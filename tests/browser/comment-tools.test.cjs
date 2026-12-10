@@ -78,7 +78,8 @@ test('comment search, automatic user tags, replay and narrow layouts work as an 
         {id:'after-close',userId:'new-user',message:'津波',createdAtMs:Date.now()},
         {id:'removed-tag',userId:'a',message:'地震',createdAtMs:Date.now()}]});
     });
-    const saved=await waitForStorage(worker,'userTags',s=>s.userTags?.['new-user']?.includes('災害情報'));
+    // Tagging of captured comments is coalesced (30 s after the last save, #27).
+    const saved=await waitForStorage(worker,'userTags',s=>s.userTags?.['new-user']?.includes('災害情報'),45000);
     assert.deepEqual(saved.userTags.a,['識別用']);
 
   }finally{await context.close();}

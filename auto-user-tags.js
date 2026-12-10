@@ -57,10 +57,13 @@
   function start() {
     if (!started) {
       started = true;
+      const run = () => refresh().catch(error => console.warn('[ABEMA] Auto tags save failed:', error));
+      // Comment saves are frequent; tag every comment batch at most every 30-120 s (#27).
+      const runSoon = tools.coalesce(run, { delayMs: 30000, maxWaitMs: 120000 });
       chrome.storage.onChanged.addListener((changes, area) => {
-        if (area === 'local' && ['comments', 'autoTagSettings', 'moderationSettings', 'lastTransferImportAt'].some(key => changes[key])) {
-          refresh().catch(error => console.warn('[ABEMA] Auto tags save failed:', error));
-        }
+        if (area !== 'local') return;
+        if (['autoTagSettings', 'moderationSettings', 'lastTransferImportAt'].some(key => changes[key])) run();
+        else if (changes.comments) runSoon();
       });
     }
     return refresh();

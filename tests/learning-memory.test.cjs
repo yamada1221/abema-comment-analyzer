@@ -42,10 +42,11 @@ test('global and per-user bounds hold even for imported archives', () => {
 test('background persists memory across history removal and prunes after unmute', async () => {
   const state={comments:comments('m',now),mutedUsers:['m'],moderationSettings:{learningEnabled:true}};
   const listeners=[];
-  const ctx=vm.createContext({console,navigator:{locks:{request:async(_key,fn)=>fn()}},chrome:{storage:{local:{
+  const ctx=vm.createContext({console,setTimeout,clearTimeout,navigator:{locks:{request:async(_key,fn)=>fn()}},chrome:{storage:{local:{
     get:async keys=>Object.fromEntries(keys.filter(k=>k in state).map(k=>[k,structuredClone(state[k])])),
     set:async update=>{Object.assign(state,structuredClone(update));}
   },onChanged:{addListener:fn=>listeners.push(fn)}}}});
+  vm.runInContext(fs.readFileSync(require('node:path').join(__dirname,'../comment-tools.js'),'utf8'),ctx);
   vm.runInContext(fs.readFileSync(require('node:path').join(__dirname,'../learning-model.js'),'utf8'),ctx);
   const source=fs.readFileSync(require('node:path').join(__dirname,'../background.js'),'utf8');
   vm.runInContext(source.slice(source.indexOf('// A single writer')),ctx);
