@@ -526,7 +526,13 @@ function refreshLearningMemory() {
   }));
   learningMemoryQueue.catch(error => console.warn('[ABEMA] Learning memory save failed:', error));
 }
+// Comment saves arrive every few seconds; rebuilding learning memory from the full
+// history on each one overloaded the service worker (#27). Coalesce those, but react
+// immediately to mute/settings/import changes.
+const refreshLearningMemorySoon = ABEMACommentTools.coalesce(refreshLearningMemory, { delayMs: 30000, maxWaitMs: 120000 });
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && ['comments', 'mutedUsers', 'learningAutoMutedUsers', 'moderationSettings', 'lastTransferImportAt'].some(key => changes[key])) refreshLearningMemory();
+  if (area !== 'local') return;
+  if (['mutedUsers', 'learningAutoMutedUsers', 'moderationSettings', 'lastTransferImportAt'].some(key => changes[key])) refreshLearningMemory();
+  else if (changes.comments) refreshLearningMemorySoon();
 });
 refreshLearningMemory();

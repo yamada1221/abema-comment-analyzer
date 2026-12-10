@@ -29,6 +29,16 @@
   let flushAgain = false;
   let lastEventFlushAt = 0;
   let flushing = false;
+  // Save cadence (#27). Each save makes the service worker touch the full history,
+  // so batch more per message and back off while the worker is restarting.
+  const FLUSH_INTERVAL_MS = 5000;
+  const FLUSH_BATCH = 50;
+  const RETRY_BASE_MS = 1000;
+  const RETRY_MAX_MS = 30000;
+  let lastFlushAt = 0;
+  let failureStreak = 0;
+  let retryAt = 0;
+  let drainTimer = null;
   let savingCount = 0;
   let contextValid = true;
   let moderation = { ...DEFAULT_MODERATION };
@@ -253,7 +263,20 @@
     }
   }
 
-  async function flush() {
+  function isTransientMessagingError(error) {
+    const message = String(error?.message || error || '');
+    return message.includes('Receiving end does not exist') ||
+      message.includes('message channel closed') ||
+      message.includes('message port closed');
+  }
+
+  function scheduleDrain(delay) {
+    if (drainTimer || !queue.length) return;
+    drainTimer = setTimeout(() => { drainTimer = null; flush(); }, Math.max(0, delay));
+  }
+
+  // force: heartbeat / visibility / pagehide may skip the interval and retry wait.
+  async function flush({ force = false } = {}) {
     if (!isContextValid()) {
       contextValid = false;
       queue = [];
@@ -261,24 +284,39 @@
     }
     if (flushing) { flushAgain = true; return; }
     if (queue.length === 0) return;
+    if (!force && Date.now() < retryAt) { scheduleDrain(retryAt - Date.now()); return; }
     flushAgain = false;
     flushing = true;
+    lastFlushAt = Date.now();
     const batch = queue.splice(0, queue.length);
     savingCount = batch.length;
     try {
       const result = await chrome.runtime.sendMessage({ source: SOURCE, type: 'APPEND_CAPTURED_COMMENTS', comments: batch });
       if (!result?.ok) throw new Error(result?.error || 'Comment save was not acknowledged');
+      if (failureStreak) console.warn(`[ABEMA Comment Analyzer] comment save recovered after ${failureStreak} failed attempt(s)`);
+      failureStreak = 0;
+      retryAt = 0;
       if (result.skipped) return;
       if (moderation.learningEnabled && Date.now() - lastLearningRun > 12000) scheduleLearningAnalysis(3000);
     } catch (error) {
       if (!invalidateContext(error)) {
         if (captureEnabled) queue = batch.concat(queue);
-        console.warn('[ABEMA Comment Analyzer] flush failed; will retry:', error);
+        failureStreak++;
+        const wait = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (failureStreak - 1));
+        retryAt = Date.now() + wait;
+        // The service worker restarting under load is expected; log the first failure of a streak only.
+        if (failureStreak === 1 || !isTransientMessagingError(error)) {
+          console.warn(`[ABEMA Comment Analyzer] flush failed; will retry in ${Math.round(wait / 1000)}s:`, error);
+        }
       }
     } finally {
       flushing = false;
       savingCount = 0;
-      if (flushAgain) { flushAgain = false; flush(); }
+      if (flushAgain || queue.length) {
+        flushAgain = false;
+        if (queue.length >= FLUSH_BATCH && Date.now() >= retryAt) flush();
+        else scheduleDrain(Math.max(retryAt, lastFlushAt + FLUSH_INTERVAL_MS) - Date.now());
+      }
     }
   }
 
@@ -395,7 +433,8 @@
       const reason = moderationReason(comment);
       if (reason) autoMute(comment, reason);
       // Incoming events are not subject to hidden-tab timer throttling.
-      if (flushing || queue.length >= 20 || Date.now() - lastEventFlushAt >= 1500) {
+      if (flushing) flushAgain = true;
+      else if (queue.length >= FLUSH_BATCH || Date.now() - lastEventFlushAt >= FLUSH_INTERVAL_MS) {
         lastEventFlushAt = Date.now();
         flush();
       }
@@ -419,7 +458,7 @@
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (!message || message.source !== SOURCE) return;
       if (message.type === 'CAPTURE_HEARTBEAT') {
-        flush().then(() => sendResponse({ ok: true, pending: queue.length + savingCount, enabled: captureEnabled }));
+        flush({ force: true }).then(() => sendResponse({ ok: true, pending: queue.length + savingCount, enabled: captureEnabled }));
         return true;
       } else if (message.type === 'AUTO_PROGRAM_STATE_REQUEST') {
         sendResponse(detectProgramKeyword(message.keyword));
@@ -443,7 +482,7 @@
       if (area !== 'local') return;
       if (changes.captureEnabled) {
         captureEnabled = changes.captureEnabled.newValue !== false;
-        if (!captureEnabled) { queue = []; userActivity.clear(); lastNonEmojiAt.clear(); }
+        if (!captureEnabled) { queue = []; failureStreak = 0; retryAt = 0; userActivity.clear(); lastNonEmojiAt.clear(); }
       }
       if (changes.mutedUsers) {
         mutedUsersCache = new Set((changes.mutedUsers.newValue || []).map(String));
@@ -469,10 +508,10 @@
       clearInterval(timer);
       return;
     }
-    flush();
-  }, 1500);
+    if (Date.now() - lastFlushAt >= FLUSH_INTERVAL_MS) flush();
+  }, 1000);
 
-  document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
-  window.addEventListener('pagehide', () => flush());
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flush({ force: true }); });
+  window.addEventListener('pagehide', () => flush({ force: true }));
   loadRuntimeSettings();
 })();
