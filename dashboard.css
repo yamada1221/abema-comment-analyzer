@@ -76,6 +76,12 @@ mark{background:#eac965;color:#201900;border-radius:2px}
 #commentStatus,#replayStatus,#autoTagStatus{font-size:13px;color:#b4d9f3;overflow-wrap:anywhere}
 #userSearch{max-width:100%;width:240px}
 .summary{margin-top:16px}
+#tagMerge{margin:16px 0;overflow-wrap:anywhere}
+#tagMerge [hidden]{display:none}
+#tagMergeReport table{table-layout:fixed;width:100%;margin:12px 0}
+#tagMergeReport th:last-child,#tagMergeReport td:last-child{width:100px}
+#tagMergeSkippedList{max-height:240px;overflow:auto;padding-left:24px}
+#tagMergeConfirmControls{justify-content:flex-start;margin-top:12px}
 @media(max-width:600px){.explorer-controls .query-field{grid-column:1/-1}#userSearch{width:100%}.comment-heading{align-items:flex-start}.comment-heading time{flex-basis:100%}.comment-results{max-height:480px}.section-nav{gap:4px 14px}}
 
 @media(max-width:600px){.explorer-controls{grid-template-columns:repeat(2,minmax(0,1fr))}.explorer-controls .check-label{grid-column:1/-1}}

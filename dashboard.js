@@ -486,6 +486,100 @@ $('openTagUser').onsubmit = event => {
   } catch (error) { $('tagLookupStatus').textContent = error.message || String(error); }
 };
 
+let tagMergePending = null, tagMergeBusy = false, tagMergeReadRevision = 0;
+
+function setTagMergeStatus(message, error = false) {
+  $('tagMergeStatus').textContent = message;
+  $('tagMergeStatus').classList.toggle('error-text', error);
+}
+
+function renderTagMergePreview(result, saved = false) {
+  const s = result.summary;
+  $('tagMergeReport').hidden = false;
+  $('tagMergeSummary').textContent = `${saved ? '追加結果' : '追加予定'}: ${s.addedUsers}人に${s.addedTags}個のタグ。対象${s.requestedUsers}人、登録済み${s.existingTags}個、自動タグ除外の解除${s.clearedExclusions}個、上限で追加できないユーザー${s.skipped.length}人。`;
+  $('tagMergeCounts').replaceChildren(...s.tagCounts.map(({ tag, count }) => {
+    const row = document.createElement('tr');
+    for (const value of [tag, `${count}人`]) {
+      const cell = document.createElement('td'); cell.textContent = value; row.append(cell);
+    }
+    return row;
+  }));
+  $('tagMergeSkipped').hidden = s.skipped.length === 0;
+  $('tagMergeSkippedList').replaceChildren(...s.skipped.map(({ userId, tags }) => {
+    const item = document.createElement('li'); item.textContent = `${userId}: ${tags.join(', ')}`; return item;
+  }));
+  $('tagMergeConfirmControls').hidden = saved;
+  $('confirmTagMerge').disabled = !result.changed;
+}
+
+async function readTagMergePreview(input) {
+  const data = await chrome.storage.local.get(['userTags', 'autoTagExclusions', 'storageSchemaVersion']);
+  if (Number(data.storageSchemaVersion) > STORAGE_SCHEMA_VERSION) throw new Error('新しい保存形式です。拡張機能を更新してください。');
+  return ABEMATagMerge.preview(input, data.userTags, data.autoTagExclusions);
+}
+
+async function importTagMergeFile(file) {
+  if (!file || tagMergeBusy) return;
+  const revision = ++tagMergeReadRevision;
+  tagMergePending = null;
+  $('tagMergeReport').hidden = true;
+  $('tagMergeFile').value = '';
+  setTagMergeStatus('ファイルを確認しています。');
+  try {
+    const input = ABEMATagMerge.parse(JSON.parse(await file.text()));
+    const result = await readTagMergePreview(input);
+    if (revision !== tagMergeReadRevision) return;
+    tagMergePending = { input, snapshot: result.snapshot, changed: result.changed };
+    renderTagMergePreview(result);
+    setTagMergeStatus(result.changed ? '追加内容を確認して「確認して追加する」を押してください。' : '追加・除外解除できる変更はありません。結果を確認してください。');
+  } catch (error) {
+    if (revision === tagMergeReadRevision) setTagMergeStatus(`読み込みに失敗しました: ${error.message || error}`, true);
+  }
+}
+
+async function confirmTagMerge() {
+  if (!tagMergePending?.changed || tagMergeBusy) return;
+  tagMergeBusy = true;
+  for (const id of ['importTagMerge', 'confirmTagMerge', 'cancelTagMerge']) $(id).disabled = true;
+  try {
+    const outcome = await withUserTagsLock(async () => {
+      const result = await readTagMergePreview(tagMergePending.input);
+      if (result.snapshot !== tagMergePending.snapshot) return { result, reconfirm: true };
+      if (result.changed) await chrome.storage.local.set({ userTags: result.userTags, autoTagExclusions: result.autoTagExclusions });
+      return { result, reconfirm: false };
+    });
+    if (outcome.reconfirm) {
+      tagMergePending.snapshot = outcome.result.snapshot;
+      tagMergePending.changed = outcome.result.changed;
+      renderTagMergePreview(outcome.result);
+      setTagMergeStatus('対象ユーザーの保存内容が変わりました。更新された追加内容を確認し、もう一度「確認して追加する」を押してください。');
+    } else {
+      tagMergePending = null;
+      renderTagMergePreview(outcome.result, true);
+      setTagMergeStatus(`追加完了: ${outcome.result.summary.addedUsers}人に${outcome.result.summary.addedTags}個のタグを追加しました。`);
+    }
+  } catch (error) {
+    setTagMergeStatus(`追加に失敗しました: ${error.message || error}`, true);
+  } finally {
+    tagMergeBusy = false;
+    $('importTagMerge').disabled = false;
+    $('cancelTagMerge').disabled = false;
+    // A no-change preview stays disabled; a failed save remains retryable.
+    $('confirmTagMerge').disabled = !tagMergePending?.changed;
+  }
+}
+
+$('importTagMerge').onclick = () => $('tagMergeFile').click();
+$('tagMergeFile').onchange = event => importTagMergeFile(event.target.files?.[0]);
+$('confirmTagMerge').onclick = confirmTagMerge;
+$('cancelTagMerge').onclick = () => {
+  if (tagMergeBusy) return;
+  tagMergeReadRevision++;
+  tagMergePending = null;
+  $('tagMergeReport').hidden = true;
+  setTagMergeStatus('一括追加を中止しました。');
+};
+
 function renderBackgroundCapture(status){if(!status){$('backgroundCaptureStatus').textContent='バックグラウンド接続の確認待ちです。';return;}const when=new Date(status.updatedAt).toLocaleTimeString('ja-JP',{timeZone:'Asia/Tokyo'});$('backgroundCaptureStatus').textContent=status.enabled?`バックグラウンド: 接続 ${status.connected}/${status.tabs}タブ / 自動休止を抑制 ${status.protectedTabs}タブ / 保存待ち ${status.pending}件 / 確認 ${when}${status.discarded?' / 休止済みタブは再読み込みが必要です。':''}${status.connected<status.tabs?' / 未接続のABEMAタブを再読み込みしてください。':''}`:'コメント記録は停止中です。';}
 
 (async()=>{await ensureStorageSchema();await ABEMAAutoUserTags.start();await load();})().catch(error=>setTransferStatus(`読み込みに失敗しました: ${error.message||error}`,true));
