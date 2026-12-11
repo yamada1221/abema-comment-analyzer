@@ -27,6 +27,8 @@
   let queue = [];
   let captureEnabled = false;
   let flushAgain = false;
+  // A forced save (heartbeat / hidden / pagehide) requested while another save is in flight.
+  let forceAgain = false;
   let lastEventFlushAt = 0;
   let flushing = false;
   // Save cadence (#27). Each save makes the service worker touch the full history,
@@ -283,7 +285,7 @@
       queue = [];
       return;
     }
-    if (flushing) { flushAgain = true; return; }
+    if (flushing) { flushAgain = true; if (force) forceAgain = true; return; }
     if (queue.length === 0) return;
     if (!force && Date.now() < retryAt) { scheduleDrain(retryAt - Date.now()); return; }
     flushAgain = false;
@@ -291,9 +293,11 @@
     lastFlushAt = Date.now();
     const batch = queue.splice(0, queue.length);
     savingCount = batch.length;
+    let saved = false;
     try {
       const result = await chrome.runtime.sendMessage({ source: SOURCE, type: 'APPEND_CAPTURED_COMMENTS', comments: batch });
       if (!result?.ok) throw new Error(result?.error || 'Comment save was not acknowledged');
+      saved = true;
       if (failureStreak) console.warn(`[ABEMA Comment Analyzer] comment save recovered after ${failureStreak} failed attempt(s)`);
       failureStreak = 0;
       retryAt = 0;
@@ -313,9 +317,15 @@
     } finally {
       flushing = false;
       savingCount = 0;
+      const forceNext = forceAgain;
+      forceAgain = false;
       if (flushAgain || queue.length) {
         flushAgain = false;
-        if (queue.length >= FLUSH_BATCH && Date.now() >= retryAt) flush();
+        // Carry a forced request made during this save over to the remainder: timers may
+        // never fire again after pagehide/hidden. After a failure, keep the back-off instead
+        // of retrying immediately in a loop.
+        if (forceNext && saved) flush({ force: true });
+        else if (queue.length >= FLUSH_BATCH && Date.now() >= retryAt) flush();
         else scheduleDrain(Math.max(retryAt, lastFlushAt + FLUSH_INTERVAL_MS) - Date.now());
       }
     }
@@ -484,7 +494,7 @@
       if (changes.captureEnabled) {
         captureEnabled = changes.captureEnabled.newValue === true;
         postToPage('SET_CAPTURE_ENABLED', { enabled: captureEnabled });
-        if (!captureEnabled) { queue = []; failureStreak = 0; retryAt = 0; userActivity.clear(); lastNonEmojiAt.clear(); }
+        if (!captureEnabled) { queue = []; forceAgain = false; failureStreak = 0; retryAt = 0; userActivity.clear(); lastNonEmojiAt.clear(); }
       }
       if (changes.mutedUsers) {
         mutedUsersCache = new Set((changes.mutedUsers.newValue || []).map(String));

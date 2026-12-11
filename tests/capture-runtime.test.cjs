@@ -67,3 +67,25 @@ test('a write that fails after recording is stopped cannot resurrect its batch o
   const h=await harness();h.hold();h.failNext();h.comment('a');await settle();h.disable();h.release();await settle();
   h.enable();await h.heartbeat();assert.equal(h.writes.length,0);
 });
+
+// Review on #29: a forced save requested while another save is in flight must not wait
+// for the drain timer, because timers may never fire after pagehide / hidden.
+for (const [name,trigger] of [
+  ['pagehide',h=>h.events.pagehide()],
+  ['visibilitychange to hidden',h=>{h.document.hidden=true;h.events['document:visibilitychange']();}],
+  ['heartbeat',h=>{h.heartbeat();}],
+]) test(`${name} during a save drains a small remainder immediately`,async()=>{
+  const h=await harness(false);h.hold();h.comment('a');await settle();
+  h.comment('b');trigger(h);h.release();await settle();await settle();
+  assert.deepEqual(h.writes.flatMap(m=>m.comments.map(c=>c.id)),['a','b']);
+});
+test('a forced save during a failing save keeps the back-off instead of retrying in a loop',async()=>{
+  const h=await harness(false);h.hold();h.failNext('Could not establish connection. Receiving end does not exist.');h.comment('a');await settle();
+  h.comment('b');h.events.pagehide();h.release();await settle();await settle();
+  assert.equal(h.attempts(),1);assert.equal(h.writes.length,0);
+  for(let i=0;i<5;i++){h.comment(`x${i}`);await settle();}
+  assert.equal(h.attempts(),1,'arrivals during the back-off do not retry');
+  await h.heartbeat();
+  assert.equal(h.attempts(),2);
+  assert.deepEqual(h.writes[0].comments.map(c=>c.id),['a','b','x0','x1','x2','x3','x4']);
+});
