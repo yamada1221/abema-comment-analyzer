@@ -40,6 +40,7 @@ PACKAGE_FILES = frozenset({
     "popup.html",
     "popup.js",
     "privacy.html",
+    "tag-merge.js",
     "user-tags.js",
     "icons/icon-16.png",
     "icons/icon-32.png",
