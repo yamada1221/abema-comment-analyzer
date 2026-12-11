@@ -14,13 +14,15 @@ function harness(existing=[]) {
   const start=background.indexOf('async function appendCapturedComments(');
   if(start>=0)vm.runInContext(background.slice(start,background.indexOf('\nfunction ',start)),worker);
   function tab(batch){
-  const ctx=vm.createContext({SOURCE:'abema-comment-analyzer',queue:structuredClone(batch),flushing:false,savingCount:0,flushAgain:false,contextValid:true,captureEnabled:true,isContextValid:()=>true,invalidateContext:()=>false,moderation:{learningEnabled:false},chrome:{storage:{local},runtime:{sendMessage:async message=>{
+  const ctx=vm.createContext({SOURCE:'abema-comment-analyzer',queue:structuredClone(batch),flushing:false,savingCount:0,flushAgain:false,forceAgain:false,contextValid:true,captureEnabled:true,isContextValid:()=>true,invalidateContext:()=>false,moderation:{learningEnabled:false},setTimeout:()=>0,clearTimeout(){},chrome:{storage:{local},runtime:{sendMessage:async message=>{
     assert.equal(message.type,'APPEND_CAPTURED_COMMENTS');
     return worker.appendCapturedComments(message.comments);
   }}},console:{warn(){}}});
   if(source.includes('  const RETENTION_MS'))
   vm.runInContext(source.slice(source.indexOf('  const RETENTION_MS'),source.indexOf('  const DEFAULT_MODERATION')),ctx);
-  vm.runInContext(source.slice(source.indexOf('  async function flush()'),source.indexOf('  function ',source.indexOf('  async function flush()'))),ctx);
+  // flush() and its helpers, with the save-cadence state they use (#27).
+  vm.runInContext(source.slice(source.indexOf('  const FLUSH_INTERVAL_MS'),source.indexOf('  let savingCount')),ctx);
+  vm.runInContext(source.slice(source.indexOf('  function isTransientMessagingError'),source.indexOf('  function visibleForProgramDetection')),ctx);
   return ctx;
   }
   return {state,tab,failNext:()=>{fail=true;}};
@@ -36,7 +38,7 @@ test('simultaneous tabs retain both batches instead of overwriting one another',
 });
 test('failed writes are retried with newer arrivals and deduplicated after an uncertain acknowledgement',async()=>{
   const h=harness(),a=h.tab([comment('a')]);h.failNext();
-  await a.flush();a.queue.push(comment('b'));await a.flush();
+  await a.flush();a.queue.push(comment('b'));await a.flush({force:true});
   assert.deepEqual(h.state.comments.map(c=>c.id),['a','b']);
   a.queue.push(h.state.comments[0]);await a.flush();
   assert.equal(h.state.comments.length,2);
