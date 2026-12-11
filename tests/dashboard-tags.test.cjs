@@ -50,7 +50,7 @@ async function dashboard(store) {
   w.HTMLCanvasElement.prototype.getContext = () => ({ clearRect() {}, fillRect() {}, fillText() {} });
   w.HTMLElement.prototype.scrollIntoView = () => {};
   w.confirm = () => true;
-  for (const file of ['user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'comment-tools.js', 'auto-user-tags.js', 'dashboard-explorer.js', 'dashboard.js']) w.eval(fs.readFileSync(path.join(root, file), 'utf8'));
+  for (const file of ['user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'comment-tools.js', 'auto-user-tags.js', 'tag-merge.js', 'dashboard-explorer.js', 'dashboard.js']) w.eval(fs.readFileSync(path.join(root, file), 'utf8'));
   await settle();
   assert.equal(w.document.getElementById('versionInfo').textContent, 'v0.11.0 / 保存形式 6');
   assert.doesNotMatch(w.document.getElementById('transferStatus').textContent, /失敗/);
@@ -71,6 +71,119 @@ function fixture() {
     captureEnabled: true, autoProgramSettings: { enabled: false, keyword: '番組' }
   });
 }
+
+const tagMergeFile = tags => ({ text: async () => JSON.stringify({ format: 'abema-comment-analyzer-tag-merge', version: 1, tags }) });
+const withoutTagData = state => Object.fromEntries(Object.entries(clone(state)).filter(([key]) => !['userTags', 'autoTagExclusions'].includes(key)));
+
+test('bulk tag preview writes nothing, confirmed import preserves non-tag data and is idempotent', async () => {
+  const store = fixture();
+  store.state.userTags = { 'user-a': ['keep'] };
+  store.state.autoTagExclusions = { 'user-a': ['new', 'other'] };
+  const page = await dashboard(store);
+  try {
+    const before = clone(store.state);
+    const file = tagMergeFile({ 'user-a': ['new', '<script>test</script>'], unknown: ['new'] });
+    await page.w.importTagMergeFile(file);
+    assert.deepEqual(store.state, before);
+    assert.match(page.el('tagMergeSummary').textContent, /2人に3個/);
+    assert.equal(page.el('tagMergeCounts').querySelector('script'), null);
+    await page.el('confirmTagMerge').onclick(); await settle();
+    assert.deepEqual(store.state.userTags, { 'user-a': ['keep', 'new', '<script>test</script>'], unknown: ['new'] });
+    assert.deepEqual(store.state.autoTagExclusions, { 'user-a': ['other'] });
+    assert.deepEqual(withoutTagData(store.state), withoutTagData(before));
+    assert.match(page.el('tagMergeStatus').textContent, /追加完了/);
+    assert.equal(page.el('tagMergeConfirmControls').hidden, true);
+    await page.w.importTagMergeFile(file);
+    assert.equal(page.el('confirmTagMerge').disabled, true);
+    assert.match(page.el('tagMergeSummary').textContent, /0人に0個/);
+  } finally { page.close(); }
+});
+
+test('bulk tags require confirmation again after target changes and preserve unrelated concurrent edits', async () => {
+  const store = fixture(), page = await dashboard(store);
+  try {
+    await page.w.importTagMergeFile(tagMergeFile({ 'user-a': ['new'] }));
+    await store.local.set({ userTags: { 'user-a': ['concurrent'], other: ['kept'] } });
+    await page.el('confirmTagMerge').onclick();
+    assert.deepEqual(store.state.userTags, { 'user-a': ['concurrent'], other: ['kept'] });
+    assert.match(page.el('tagMergeStatus').textContent, /もう一度/);
+    await store.local.set({ userTags: { ...store.state.userTags, untouched: ['latest'] } });
+    await page.el('confirmTagMerge').onclick();
+    assert.deepEqual(store.state.userTags, { 'user-a': ['concurrent', 'new'], other: ['kept'], untouched: ['latest'] });
+  } finally { page.close(); }
+});
+
+test('bulk tags show capped users and omitted names before and after saving', async () => {
+  const store = fixture();
+  store.state.userTags = { 'user-a': Array.from({ length: 11 }, (_, i) => `tag${i}`) };
+  const page = await dashboard(store);
+  try {
+    await page.w.importTagMergeFile(tagMergeFile({ 'user-a': ['fits', 'omitted'] }));
+    assert.match(page.el('tagMergeSummary').textContent, /1人に1個/);
+    assert.match(page.el('tagMergeSkippedList').textContent, /user-a: omitted/);
+    assert.equal(page.el('tagMergeSkipped').hidden, false);
+    await page.el('confirmTagMerge').onclick();
+    assert.equal(store.state.userTags['user-a'].length, 12);
+    assert.equal(store.state.userTags['user-a'].at(-1), 'fits');
+    assert.match(page.el('tagMergeSkippedList').textContent, /omitted/);
+  } finally { page.close(); }
+});
+
+test('bulk tags cancel, malformed files and future schema never apply a stale preview', async () => {
+  const store = fixture(), page = await dashboard(store);
+  try {
+    const before = clone(store.state);
+    await page.w.importTagMergeFile(tagMergeFile({ 'user-a': ['new'] }));
+    page.el('cancelTagMerge').onclick();
+    await page.el('confirmTagMerge').onclick();
+    assert.deepEqual(store.state, before);
+    for (const text of ['not JSON', JSON.stringify({ format: 'abema-comment-analyzer-transfer', version: 1, tags: {} }),
+      JSON.stringify({ format: 'abema-comment-analyzer-tag-merge', version: 1, tags: { a: [1] } })]) {
+      await page.w.importTagMergeFile(tagMergeFile({ 'user-a': ['new'] }));
+      await page.w.importTagMergeFile({ text: async () => text });
+      await page.el('confirmTagMerge').onclick();
+      assert.match(page.el('tagMergeStatus').textContent, /失敗/);
+      assert.deepEqual(store.state, before);
+    }
+    await page.w.importTagMergeFile(tagMergeFile({ 'user-a': ['new'] }));
+    store.state.storageSchemaVersion = 99;
+    await page.el('confirmTagMerge').onclick();
+    assert.match(page.el('tagMergeStatus').textContent, /新しい保存形式/);
+    assert.deepEqual(store.state.userTags, before.userTags);
+  } finally { page.close(); }
+});
+
+test('failed bulk tag writes remain retryable without changing stored tags', async () => {
+  const store = fixture(), page = await dashboard(store);
+  try {
+    const before = clone(store.state);
+    await page.w.importTagMergeFile(tagMergeFile({ 'user-a': ['new'] }));
+    const write = store.local.set;
+    let fail = true;
+    store.local.set = async update => {
+      if (fail && update.userTags) { fail = false; throw new Error('disk full'); }
+      return write(update);
+    };
+    await page.el('confirmTagMerge').onclick();
+    assert.deepEqual(store.state.userTags, before.userTags);
+    assert.equal(page.el('confirmTagMerge').disabled, false);
+    assert.match(page.el('tagMergeStatus').textContent, /disk full/);
+    await page.el('confirmTagMerge').onclick();
+    assert.deepEqual(store.state.userTags['user-a'], ['new']);
+  } finally { page.close(); }
+});
+
+test('only the newest selected bulk tag file can be confirmed', async () => {
+  const store = fixture(), page = await dashboard(store);
+  try {
+    let release;
+    const first = page.w.importTagMergeFile({ text: () => new Promise(resolve => release = resolve) });
+    await page.w.importTagMergeFile(tagMergeFile({ 'user-b': ['latest'] }));
+    release(await tagMergeFile({ 'user-a': ['old'] }).text()); await first;
+    await page.el('confirmTagMerge').onclick();
+    assert.deepEqual(store.state.userTags, { 'user-b': ['latest'] });
+  } finally { page.close(); }
+});
 
 test('select and revoke one comment, retain it after history expiry, and transfer it', async () => {
   const store=fixture(),page=await dashboard(store);

@@ -36,6 +36,18 @@
   <label for="replaySeek">再生位置</label><input id="replaySeek" type="range" min="0" max="1" value="0" step="1">
   <p id="replayStatus" role="status"></p><div id="replayComments" class="comment-results replay-comments"></div>
 </section>
+<section id="tagMerge" class="chartbox">
+  <div class="titleRow"><h2>タグを一括追加</h2><button id="importTagMerge" type="button">タグ付けファイルを読み込む</button></div>
+  <p class="muted-text">タグ付け用JSONを読み込み、追加内容を確認してから保存します。既存タグを優先して1人12個まで追加できます。同じファイルを再度読み込んでも重複しません。</p>
+  <input id="tagMergeFile" type="file" accept="application/json,.json" hidden aria-label="タグ付けファイル">
+  <p id="tagMergeStatus" role="status" aria-live="polite"></p>
+  <div id="tagMergeReport" hidden>
+    <p id="tagMergeSummary"></p>
+    <table aria-label="タグごとの追加人数"><thead><tr><th>タグ</th><th>追加人数</th></tr></thead><tbody id="tagMergeCounts"></tbody></table>
+    <details id="tagMergeSkipped" hidden><summary>12個の上限で追加できないユーザー・タグ</summary><ul id="tagMergeSkippedList"></ul></details>
+    <div id="tagMergeConfirmControls" class="actions"><button id="confirmTagMerge" type="button">確認して追加する</button><button id="cancelTagMerge" type="button">中止</button></div>
+  </div>
+</section>
 <section id="userAnalysis" class="layout"><div><div class="titleRow"><h2>投稿者ランキング</h2><input id="userSearch" aria-label="投稿者のID・タグ・本文検索" placeholder="投稿者のID・タグ・本文検索"></div><div class="tag-toolbar"><label for="tagFilter">タグで絞り込み</label><select id="tagFilter"><option value="">全ユーザー</option></select></div>
 <form id="openTagUser" class="tag-lookup"><label for="tagUserId">IDを指定してタグを編集</label><div class="actions"><input id="tagUserId" maxlength="200" placeholder="ユーザーID" required><button type="submit">開く</button></div><span id="tagLookupStatus" class="error-text" role="status"></span></form>
 <p id="userListStatus" class="muted-text"></p><div class="user-table-wrap" tabindex="0" role="region" aria-label="投稿者ランキング（横スクロールできます）"><table><thead><tr><th>投稿者</th><th>件数</th><th>割合</th><th>平均間隔</th><th></th></tr></thead><tbody id="usersBody"></tbody></table></div><button id="moreUsers" type="button" hidden>さらに200人表示</button></div>
@@ -86,4 +98,4 @@
 <div style="margin-top:14px"><h3>学習型ミュート候補</h3><div id="learningStatus" style="color:#aaa;margin-bottom:8px"></div><div id="learningCandidates" style="max-height:300px;overflow:auto"></div></div>
 <div style="margin-top:14px"><h3>自動ミュート履歴</h3><p class="muted-text">取り消すと、そのユーザーのミュートを解除し、ミュート済みユーザーから自動保存した学習元を削除して自動判定から除外します。同じユーザーの他の自動判定も取り消し済みになります。手動でもミュートしている場合は解除されます。</p><div class="actions"><label>判定の種類 <select id="muteLogReason"><option value="">すべて</option><option value="高頻度投稿">高頻度投稿</option><option value="同文・類似連投">同文・類似連投</option><option value="絵文字のみ">絵文字のみ</option><option value="NGワード">NGワード</option><option value="学習型ミュート">学習型ミュート</option></select></label><label>日付（日本時間） <input id="muteLogDate" type="date"></label><button id="selectMuteLog" type="button">表示中の未取消を選択</button><button id="revokeSelectedMutes" type="button" disabled>選択した判定を取り消す</button></div><p id="revokeMuteStatus" role="status" aria-live="polite"></p><div id="autoMuteLog" style="max-height:220px;overflow:auto"></div></div></section>
 <details id="diagnostics" class="chartbox diagnostics"><summary>診断・コメント欄テスト</summary><div class="diagnostics-body"><div class="titleRow"><h2>コメント欄 自動オープンテスト</h2><span id="commentPanelOpenStatus" style="color:#aaa"></span></div><p style="color:#aaa">コメント欄が開かないときの動作確認に使います。ABEMAの視聴画面を開いた状態で実行し、コメント欄が自動で開くか確認します。</p><button id="openCommentPanelTest">コメント欄を自動で開くテスト</button></div></details></main>
-<script src="user-tags.js"></script><script src="learning-model.js"></script><script src="auto-program-schedules.js"></script><script src="comment-tools.js"></script><script src="auto-user-tags.js"></script><script src="dashboard-explorer.js"></script><script src="dashboard.js"></script></body></html>
+<script src="user-tags.js"></script><script src="learning-model.js"></script><script src="auto-program-schedules.js"></script><script src="comment-tools.js"></script><script src="auto-user-tags.js"></script><script src="tag-merge.js"></script><script src="dashboard-explorer.js"></script><script src="dashboard.js"></script></body></html>
