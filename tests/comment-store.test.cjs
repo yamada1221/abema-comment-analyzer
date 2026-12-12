@@ -20,8 +20,8 @@ function origin(initial = {}) {
     locks.set(name, next.catch(() => {}));
     return next;
   };
-  const context = () => {
-    const ctx = vm.createContext({ indexedDB: idb, IDBKeyRange, console, chrome: { storage: { local } }, navigator: { locks: { request: lock } } });
+  const context = (extra = {}) => {
+    const ctx = vm.createContext({ indexedDB: idb, IDBKeyRange, console, chrome: { storage: { local } }, navigator: { locks: { request: lock } }, ...extra });
     vm.runInContext(STORE_SOURCE, ctx);
     return ctx.ABEMACommentStore;
   };
@@ -125,4 +125,78 @@ test('replaceAll and clear reset the history and announce a reset', async () => 
   assert.deepEqual(plain(await store.getAll()), []);
   assert.equal(o.state.lastCommentAt, null);
   assert.equal(o.state.commentStoreRevision.kind, 'reset');
+});
+
+test('a failed asynchronous put aborts the complete migration and preserves its source for retry', async () => {
+  const { IDBObjectStore } = require('fake-indexeddb');
+  const now = Date.now(), o = origin(), seed = o.context();
+  await seed.ready();
+  await seed.append([comment('existing', 'u', now, 'original')]);
+  const legacy = [comment('new', 'u', now), comment('existing', 'u', now, 'reject-this-write')];
+  o.state.comments = legacy;
+  const put = IDBObjectStore.prototype.put;
+  // Produce a real asynchronous request error, rather than throwing before a request.
+  IDBObjectStore.prototype.put = function (record) {
+    return record.message === 'reject-this-write' ? this.add(record) : put.call(this, record);
+  };
+  const migrating = o.context();
+  try {
+    await assert.rejects(migrating.ready());
+    assert.deepEqual(o.state.comments, legacy, 'never remove the migration source after a failed request');
+    assert.deepEqual(plain(await seed.getAll()).map(c => c.message), ['original'], 'the whole transaction is rolled back');
+  } finally { IDBObjectStore.prototype.put = put; }
+  await migrating.ready();
+  assert.equal(o.state.comments, undefined);
+  assert.deepEqual(plain(await seed.getAll()).map(c => c.message).sort(), ['new', 'reject-this-write']);
+});
+
+test('incremental cursors stay monotonic across contexts and a backward wall-clock change', async () => {
+  let clock = Date.now();
+  class Clock extends Date { static now() { return clock; } }
+  const o = origin(), first = o.context({ Date: Clock });
+  await first.ready();
+  await first.append([comment('a', 'u', clock), comment('b', 'u', clock)]);
+  const cursor = await first.lastSeq();
+  const restarted = o.context({ Date: Clock });
+  await restarted.ready();
+  await restarted.append([comment('c', 'u', clock)]);
+  assert.deepEqual(plain((await first.getSince(cursor)).comments).map(c => c.id), ['c']);
+  const next = await first.lastSeq();
+  clock -= 60000;
+  const another = o.context({ Date: Clock });
+  await another.ready();
+  await another.append([comment('d', 'u', clock)]);
+  assert.deepEqual(plain((await first.getSince(next)).comments).map(c => c.id), ['d']);
+});
+
+test('failed append and replacement roll back every record and do not announce success', async () => {
+  const { IDBObjectStore } = require('fake-indexeddb');
+  for (const operation of ['append', 'replaceAll']) {
+    const now = Date.now(), o = origin(), store = o.context();
+    await store.ready();
+    await store.append([comment('original', 'u', now)]);
+    const revision = plain(o.state.commentStoreRevision);
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (record) {
+      return record.message === 'reject' ? this.add(record) : put.call(this, record);
+    };
+    try {
+      await assert.rejects(store[operation]([comment('duplicate', 'u', now), comment('duplicate', 'u', now, 'reject')]));
+      assert.deepEqual(plain(await store.getAll()).map(c => c.id), ['original']);
+      assert.deepEqual(o.state.commentStoreRevision, revision);
+    } finally { IDBObjectStore.prototype.put = put; }
+  }
+});
+
+test('simultaneous writers in different contexts allocate disjoint persisted cursors', async () => {
+  const now = Date.now();
+  class Clock extends Date { static now() { return now; } }
+  const o = origin(), first = o.context({ Date: Clock }), second = o.context({ Date: Clock });
+  await Promise.all([first.ready(), second.ready()]);
+  const [a, b] = await Promise.all([first.append([comment('a', 'u', now)]), second.append([comment('b', 'v', now)])]);
+  assert.notEqual(a.lastSeq, b.lastSeq);
+  const lower = Math.min(a.lastSeq, b.lastSeq);
+  const later = await first.getSince(lower);
+  assert.equal(later.comments.length, 1);
+  assert.equal(later.lastSeq, Math.max(a.lastSeq, b.lastSeq));
 });
