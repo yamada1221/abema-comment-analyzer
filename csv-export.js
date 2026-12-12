@@ -10,11 +10,16 @@
     const safe = (isFormulaLike(original) ? "'" : '') + original;
     return '"' + safe.replace(/"/g, '""') + '"';
   }
-  function document(rows) {
-    const header = 'time,userId,message,pageTitle,userTags';
+  // One string per line, for a Blob built from parts: a long period is not copied
+  // into one large string first (#34).
+  function parts(rows) {
     // UTF-8 BOM helps spreadsheet software detect Japanese CSV text.
-    const lines = rows.map(values => values.map(cell).join(','));
-    return '\uFEFF' + [header, ...lines].join('\r\n');
+    const out = ['\uFEFF' + 'time,userId,message,pageTitle,userTags'];
+    for (const values of rows) out.push('\r\n' + values.map(cell).join(','));
+    return out;
   }
-  globalThis.ABEMACsvExport = Object.freeze({ cell, document });
+  function document(rows) {
+    return parts(rows).join('');
+  }
+  globalThis.ABEMACsvExport = Object.freeze({ cell, parts, document });
 })();
