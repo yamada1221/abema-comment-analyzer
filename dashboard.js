@@ -16,7 +16,7 @@ const TRANSFER_KEYS=['comments','mutedUsers','learningAutoMutedUsers','analysisW
 const $=id=>document.getElementById(id);
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function commentTime(c){return Number(c.createdAtMs||c.observedAt||0);}
-function analysisAnchor(){return fixedHistoryAnchor ?? (storedComments.reduce((latest,c)=>Math.max(latest,commentTime(c)||0),0)||Date.now());}
+function analysisAnchor(){return fixedHistoryAnchor ?? (storeBounds.newest||Date.now());}
 function formatDuration(minutes){if(minutes>=1440&&minutes%1440===0)return`${minutes/1440}日`;if(minutes<60)return`${minutes}分`;if(minutes%60===0)return`${minutes/60}時間`;return`${Math.floor(minutes/60)}時間${minutes%60}分`;}
 function currentWindowFromControls(){const value=Math.max(1,Number($('windowValue').value)||1);const unit=Number($('windowUnit').value)||1;return Math.min(MAX_WINDOW_MINUTES,Math.round(value*unit));}
 function syncControlsFromMinutes(minutes){if(minutes>=1440&&minutes%1440===0){$('windowValue').value=minutes/1440;$('windowUnit').value='1440';}else if(minutes>=60&&minutes%60===0){$('windowValue').value=minutes/60;$('windowUnit').value='60';}else{$('windowValue').value=minutes;$('windowUnit').value='1';}}
@@ -168,7 +168,11 @@ async function transferSettings() {
     return data;
   });
 }
-async function exportTransfer(){try{const data=await transferSettings();data.comments=await ABEMACommentStore.getAll();data.userTags=ABEMAUserTags.normalizeMap(data.userTags);data.autoTagExclusions=ABEMAAutoUserTags.normalizeExclusions(data.autoTagExclusions);data.learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(data.learningSelectedSamples);const manifest=chrome.runtime.getManifest();const payload={format:TRANSFER_FORMAT,schemaVersion:TRANSFER_SCHEMA_VERSION,extensionVersion:manifest.version,exportedAt:new Date().toISOString(),data};const stamp=new Date().toISOString().replace(/[-:]/g,'').replace(/T/,'-').replace(/\..+$/,'');download(`abema-comment-analyzer-transfer-v${manifest.version}-${stamp}.json`,JSON.stringify(payload,null,2),'application/json');setTransferStatus(`引継ぎファイルを書き出しました。コメント ${Array.isArray(data.comments)?data.comments.length:0}件、ミュート ${(data.mutedUsers||[]).length}件、タグ付きユーザー ${Object.keys(data.userTags).length}件を含みます。`);}catch(e){setTransferStatus(`書き出しに失敗しました: ${e.message||e}`,true);}}
+// The history is never pruned, so the export reads it page by page and joins JSON
+// text, instead of holding every comment object plus a pretty-printed copy (#34).
+async function transferCommentsJson(){const pieces=[];await ABEMACommentStore.forEachPage(page=>{for(const c of page)pieces.push(JSON.stringify(c));});return {count:pieces.length,text:'['+pieces.join(',')+']'};}
+function transferJson(payload,commentsText){const {data,...head}=payload;const rest=JSON.stringify(data);const body=rest.length>2?rest.slice(0,-1)+',':'{';return JSON.stringify(head).slice(0,-1)+',"data":'+body+'"comments":'+commentsText+'}}';}
+async function exportTransfer(){try{const data=await transferSettings();data.userTags=ABEMAUserTags.normalizeMap(data.userTags);data.autoTagExclusions=ABEMAAutoUserTags.normalizeExclusions(data.autoTagExclusions);data.learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(data.learningSelectedSamples);const manifest=chrome.runtime.getManifest();const payload={format:TRANSFER_FORMAT,schemaVersion:TRANSFER_SCHEMA_VERSION,extensionVersion:manifest.version,exportedAt:new Date().toISOString(),data};const commentJson=await transferCommentsJson();const stamp=new Date().toISOString().replace(/[-:]/g,'').replace(/T/,'-').replace(/\..+$/,'');download(`abema-comment-analyzer-transfer-v${manifest.version}-${stamp}.json`,transferJson(payload,commentJson.text),'application/json');setTransferStatus(`引継ぎファイルを書き出しました。コメント ${commentJson.count}件、ミュート ${(data.mutedUsers||[]).length}件、タグ付きユーザー ${Object.keys(data.userTags).length}件を含みます。`);}catch(e){setTransferStatus(`書き出しに失敗しました: ${e.message||e}`,true);}}
 function validateTransferData(data) {
   const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
   const id = value => (typeof value === 'string' && !!value.trim()) ||
@@ -357,28 +361,78 @@ async function importTransferFile(file) {
     $('transferFile').value = '';
   }
 }
-// The dashboard keeps its own copy of the history and, after a save, reads only the
-// records saved since its last read. Restore/clear/migration ("reset") reload it all.
+// The dashboard keeps a copy of only the windows it can show (#34): up to 30 days
+// before the analysis anchor (the newest comment, or a fixed time), plus the last 30
+// days for learned-mute candidates. History is never pruned, so reading all of it on
+// every open would grow without bound. After a save it reads only the records saved
+// since its last read; restore/clear/migration ("reset") and anchor changes reload.
 let storedCommentIndex=new Map(),storedCommentsSeq=0,commentsResetVersion=0,loadedCommentsVersion=-1;
 let storedCommentsQueue=Promise.resolve();
+let storeBounds={count:0,oldest:0,newest:0},storeBoundsAt=0,storeBoundsStale=false,storeBoundsTimer=null,loadedRanges=[];
+// Tests may shorten the 15 s summary refresh before the dashboard loads.
+const STORE_BOUNDS_REFRESH_MS=Number(globalThis.ABEMA_STORE_BOUNDS_REFRESH_MS)||15000;
+function desiredCommentRanges(){
+  const now=Date.now(),span=MAX_WINDOW_MINUTES*60000;
+  const base=fixedHistoryAnchor ?? (storeBounds.newest||now);
+  const ranges=[{from:base-span,to:fixedHistoryAnchor===null?Infinity:base},
+    {from:now-ABEMACommentStore.ANALYSIS_DAYS*86400000,to:Infinity}].sort((a,b)=>a.from-b.from);
+  // Merge overlapping windows so each record is read once.
+  return ranges.reduce((out,r)=>{const last=out[out.length-1];if(last&&r.from<=last.to){last.to=Math.max(last.to,r.to);}else out.push({...r});return out;},[]);
+}
+function inCommentRanges(time,ranges){return ranges.some(r=>time>=r.from&&time<=r.to);}
+function rangesCover(outer,inner){return inner.every(r=>outer.some(l=>r.from>=l.from&&r.to<=l.to));}
+// Counting is a full index scan, so the total is refreshed at most every 15 s while
+// saves arrive. A pending refresh always runs once more after the last save, so the
+// summary settles on the final count even when no further save follows.
+function scheduleStoreBoundsRefresh(){
+  if(storeBoundsTimer!==null)return;
+  storeBoundsTimer=setTimeout(()=>{storeBoundsTimer=null;if(storeBoundsStale)scheduleCommentRefresh();},Math.max(0,STORE_BOUNDS_REFRESH_MS-(Date.now()-storeBoundsAt)));
+}
 function refreshStoredComments(){
   const next=storedCommentsQueue.catch(()=>{}).then(async()=>{
     for(;;){
       const version=commentsResetVersion;
       if(loadedCommentsVersion!==version){
         const seq=await ABEMACommentStore.lastSeq();
-        const all=await ABEMACommentStore.getAll();
+        const found=await ABEMACommentStore.bounds();
         // A reset received during a read invalidates its result, even if it finishes last.
         if(version!==commentsResetVersion)continue;
-        storedCommentIndex=new Map(all.map(c=>[ABEMACommentStore.keyOf(c),c]));
-        storedCommentsSeq=seq;
+        storeBounds=found;storeBoundsAt=Date.now();storeBoundsStale=false;
+        const ranges=desiredCommentRanges();
+        const parts=await Promise.all(ranges.map(r=>ABEMACommentStore.getRange(r)));
+        if(version!==commentsResetVersion)continue;
+        storedCommentIndex=new Map(parts.flat().map(c=>[ABEMACommentStore.keyOf(c),c]));
+        storedCommentsSeq=seq;loadedRanges=ranges;
         loadedCommentsVersion=version;
       }else{
         const {comments:added,lastSeq}=await ABEMACommentStore.getSince(storedCommentsSeq);
         if(version!==commentsResetVersion)continue;
-        if(!added.length)return;
-        for(const c of added){const key=ABEMACommentStore.keyOf(c);storedCommentIndex.delete(key);storedCommentIndex.set(key,c);}
+        let newestMayHaveMoved=false;
+        for(const c of added){
+          const t=ABEMACommentStore.timeOf(c),key=ABEMACommentStore.keyOf(c);
+          const before=storedCommentIndex.get(key);
+          // A re-save with an earlier time can move the newest comment backwards.
+          if(before&&ABEMACommentStore.timeOf(before)>=storeBounds.newest&&t<ABEMACommentStore.timeOf(before))newestMayHaveMoved=true;
+          if(t>storeBounds.newest)storeBounds.newest=t;
+          if(t&&(!storeBounds.oldest||t<storeBounds.oldest))storeBounds.oldest=t;
+          storedCommentIndex.delete(key);
+          if(inCommentRanges(t,loadedRanges))storedCommentIndex.set(key,c);
+        }
         storedCommentsSeq=lastSeq;
+        if(added.length)storeBoundsStale=true;
+        if(!storeBoundsStale)return;
+        if(newestMayHaveMoved||Date.now()-storeBoundsAt>=STORE_BOUNDS_REFRESH_MS){
+          const found=await ABEMACommentStore.bounds();
+          if(version!==commentsResetVersion)continue;
+          storeBounds=found;storeBoundsAt=Date.now();storeBoundsStale=false;
+        }else scheduleStoreBoundsRefresh();
+        const ranges=desiredCommentRanges();
+        // The windows now needed reach outside what was read (e.g. the newest comment
+        // moved back): read them again.
+        if(!rangesCover(loadedRanges,ranges)){commentsResetVersion++;continue;}
+        // The latest-anchored window moves forward with new comments; drop what left it.
+        for(const [key,c] of storedCommentIndex)if(!inCommentRanges(ABEMACommentStore.timeOf(c),ranges))storedCommentIndex.delete(key);
+        loadedRanges=ranges;
       }
       storedComments=[...storedCommentIndex.values()].sort((a,b)=>(commentTime(a)||0)-(commentTime(b)||0));
       return;
@@ -387,6 +441,8 @@ function refreshStoredComments(){
   storedCommentsQueue=next;
   return next;
 }
+// A different anchor needs a different window: reload it, then redraw.
+async function reloadCommentRange(){commentsResetVersion++;await refreshStoredComments();applyFilter();}
 // Automatic analysis uses the last 30 days (newest 100,000), like the service worker.
 function analysisWindowComments(){
   const since=Date.now()-ABEMACommentStore.ANALYSIS_DAYS*86400000;
@@ -397,7 +453,7 @@ function applyFilter(){const anchor=analysisAnchor(),span=windowMinutes*60000;co
 function groups(){const m=new Map();for(const c of comments){const u=String(c.userId||'unknown');if(!m.has(u))m.set(u,[]);m.get(u).push(c);}return[...m].map(([userId,list])=>({userId,list,count:list.length})).sort((a,b)=>b.count-a.count);}
 function avgGap(list){if(list.length<2)return'-';const t=list.map(commentTime).sort((a,b)=>a-b);let s=0;for(let i=1;i<t.length;i++)s+=t[i]-t[i-1];const sec=s/(t.length-1)/1000;return sec<60?`${sec.toFixed(1)}秒`:`${(sec/60).toFixed(1)}分`;}
 function render(){ABEMAExplorer.refresh(comments,mutedUsers,autoTagSettings,userTags);const gs=groups();$('total').textContent=comments.length;$('unique').textContent=gs.length;$('muted').textContent=mutedUsers.length;const top=gs.slice(0,10).reduce((s,g)=>s+g.count,0);$('topShare').textContent=comments.length?`${(top/comments.length*100).toFixed(1)}%`:'0%';$('timelineTitle').textContent=`${fixedHistoryAnchor===null?'最新コメント基準':new Date(fixedHistoryAnchor).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})+'基準'}・直近${formatDuration(windowMinutes)}のコメント数推移`;renderAvailableSpan();renderTimeline();renderTagFilter();renderUsers(gs);if(selected)renderDetail(selected);}
-function renderAvailableSpan(){if(!storedComments.length){$('availableSpan').textContent='保存データなし';return;}const times=storedComments.map(commentTime).filter(Boolean);if(!times.length){$('availableSpan').textContent='保存データなし';return;}const oldest=times.reduce((a,b)=>Math.min(a,b),Infinity),newest=times.reduce((a,b)=>Math.max(a,b),0);const mins=Math.max(1,Math.round((newest-oldest)/60000));$('availableSpan').textContent=`保存中: ${formatDuration(mins)} / ${storedComments.length}件 / ${new Date(oldest).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})} ～ ${new Date(newest).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})}`;}
+function renderAvailableSpan(){const {count,oldest,newest}=storeBounds;if(!count||!oldest){$('availableSpan').textContent='保存データなし';return;}const mins=Math.max(1,Math.round((newest-oldest)/60000));$('availableSpan').textContent=`保存中: ${formatDuration(mins)} / ${count}件 / ${new Date(oldest).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})} ～ ${new Date(newest).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})}`;}
 function renderUsers(gs){const q=$('userSearch').value.toLowerCase();const visible=tagFilteredGroups(gs).filter(g=>!q||g.userId.toLowerCase().includes(q)||ABEMAUserTags.get(userTags,g.userId).some(tag=>tag.toLowerCase().includes(q))||g.list.some(c=>String(c.message||'').toLowerCase().includes(q)));$('userListStatus').textContent=`${visible.length}ユーザー中 ${Math.min(userLimit,visible.length)}人表示 / 件数・割合は分析時間内のコメントが対象です。`;$('moreUsers').hidden=visible.length<=userLimit;$('usersBody').innerHTML=visible.slice(0,userLimit).map(g=>`<tr data-user="${escapeHtml(g.userId)}"><td>${escapeHtml(g.userId)}${tagBadges(g.userId)}</td><td>${g.count}</td><td>${comments.length?(g.count/comments.length*100).toFixed(1):0}%</td><td>${avgGap(g.list)}</td><td><button class="mute" data-mute="${escapeHtml(g.userId)}">${mutedUsers.includes(g.userId)?'解除':'ミュート'}</button></td></tr>`).join('');document.querySelectorAll('tr[data-user]').forEach(tr=>tr.onclick=e=>{if(e.target.dataset.mute)return;selectUser(tr.dataset.user);});document.querySelectorAll('[data-mute]').forEach(b=>b.onclick=async e=>{e.stopPropagation();await toggleMute(b.dataset.mute);});}
 async function toggleMute(uid) {
   const state = await navigator.locks.request('abema-learning-memory', async () => {
@@ -472,8 +528,8 @@ $('stopAutoProgram').onclick=async()=>{try{await chrome.runtime.sendMessage({sou
 $('openCommentPanelTest').onclick=async()=>{const id=Date.now();const tab=await findAbemaTab();if(!tab?.id){const p={status:'error',requestId:id,message:'ABEMAタブが見つかりません。ABEMAの視聴画面を開いてください。',updatedAt:id};await chrome.storage.local.set({commentPanelOpenStatus:p});renderCommentPanelOpenStatus(p);return;}const p={status:'starting',requestId:id,message:`ABEMAタブを検出しました: ${tab.title||'ABEMA'}`,updatedAt:id};await chrome.storage.local.set({commentPanelOpenStatus:p});renderCommentPanelOpenStatus(p);try{await chrome.tabs.sendMessage(tab.id,{source:'abema-comment-analyzer',type:'OPEN_COMMENT_PANEL_REQUEST',requestId:id});}catch(e){const err={status:'error',requestId:id,message:'ABEMAタブへ接続できません。拡張機能を更新後、ABEMAタブを再読み込みしてから再試行してください。',updatedAt:Date.now()};await chrome.storage.local.set({commentPanelOpenStatus:err});renderCommentPanelOpenStatus(err);}};
 $('exportTransfer').onclick=exportTransfer;$('importTransfer').onclick=()=>$('transferFile').click();$('transferFile').onchange=e=>importTransferFile(e.target.files?.[0]);
 $('saveModeration').onclick=async()=>{const settings={enabled:$('modEnabled').checked,emojiEnabled:$('emojiEnabled').checked,emojiCount:Math.min(100,Math.max(1,Math.round(Number($('emojiCount').value)||3))),emojiWindowSec:Math.min(86400,Math.max(1,Math.round(Number($('emojiWindowSec').value)||120))),rateEnabled:$('rateEnabled').checked,rateCount:Math.min(100000,Math.max(2,Number($('rateCount').value)||8)),rateWindowSec:Math.min(86400,Math.max(1,Number($('rateWindowSec').value)||30)),duplicateEnabled:$('duplicateEnabled').checked,duplicateCount:Math.min(100000,Math.max(2,Number($('duplicateCount').value)||3)),duplicateWindowSec:Math.min(86400,Math.max(1,Number($('duplicateWindowSec').value)||60)),ngEnabled:$('ngEnabled').checked,ngWords:lines($('ngWords').value),whitelistUsers:lines($('whitelistUsers').value),learningEnabled:$('learningEnabled').checked,learningMinComments:Math.min(100000,Math.max(2,Number($('learningMinComments').value)||5)),learningMinMutedUsers:Math.min(100000,Math.max(1,Number($('learningMinMutedUsers').value)||3)),learningMaxCommentsPerUser:40,learningCandidateThreshold:Math.max(0.01,Math.min(0.99,(Number($('learningCandidateThreshold').value)||25)/100)),learningSelectedMatchThreshold:Math.max(0.10,Math.min(1,(Number($('learningSelectedMatchThreshold').value)||70)/100)),learningAutoMute:$('learningAutoMute').checked,learningAutoMuteThreshold:Math.max(0.01,Math.min(1,(Number($('learningAutoMuteThreshold').value)||40)/100)),learningNormalPenalty:0.75};learningLastRun=0;await chrome.storage.local.set({moderationSettings:settings,learningRebuildRequest:Date.now()});renderModerationSettings(settings);$('moderationSaved').textContent='保存しました';renderLearningCandidates(settings,true);setTimeout(()=>$('moderationSaved').textContent='',1800);};
-$('applyWindow').onclick=async()=>{const raw=$('historyAnchor').value;const anchor=raw?Date.parse(raw+'+09:00'):null;if(raw&&!Number.isFinite(anchor)){$('historyRangeStatus').textContent='基準日時を確認してください。';return;}fixedHistoryAnchor=anchor;$('historyRangeStatus').textContent='';windowMinutes=currentWindowFromControls();await chrome.storage.local.set({analysisWindowMinutes:windowMinutes});syncControlsFromMinutes(windowMinutes);applyFilter();};
-$('showAllHistory').onclick=async()=>{fixedHistoryAnchor=null;$('historyAnchor').value='';windowMinutes=MAX_WINDOW_MINUTES;await chrome.storage.local.set({analysisWindowMinutes:windowMinutes});syncControlsFromMinutes(windowMinutes);$('historyRangeStatus').textContent='保存済みの最新コメントから30日間を表示します。';applyFilter();};
+$('applyWindow').onclick=async()=>{const raw=$('historyAnchor').value;const anchor=raw?Date.parse(raw+'+09:00'):null;if(raw&&!Number.isFinite(anchor)){$('historyRangeStatus').textContent='基準日時を確認してください。';return;}fixedHistoryAnchor=anchor;$('historyRangeStatus').textContent='';windowMinutes=currentWindowFromControls();await chrome.storage.local.set({analysisWindowMinutes:windowMinutes});syncControlsFromMinutes(windowMinutes);await reloadCommentRange();};
+$('showAllHistory').onclick=async()=>{fixedHistoryAnchor=null;$('historyAnchor').value='';windowMinutes=MAX_WINDOW_MINUTES;await chrome.storage.local.set({analysisWindowMinutes:windowMinutes});syncControlsFromMinutes(windowMinutes);$('historyRangeStatus').textContent='保存済みの最新コメントから30日間を表示します。';await reloadCommentRange();};
 $('loadHistory').onclick=async()=>{const id=Date.now();const tab=await findAbemaTab();if(!tab?.id){const p={status:'error',requestId:id,message:'ABEMAタブが見つかりません。ABEMAを開いてコメント欄を表示してください。',updatedAt:id};await chrome.storage.local.set({historyLoadProgress:p});renderHistoryStatus(p);return;}historyTargetTabId=tab.id;const p={status:'starting',requestId:id,message:`ABEMAタブを検出しました。取得開始: ${tab.title||'ABEMA'}`,updatedAt:id};await chrome.storage.local.set({historyLoadProgress:p});renderHistoryStatus(p);try{await chrome.tabs.sendMessage(tab.id,{source:'abema-comment-analyzer',type:'LOAD_HISTORY_REQUEST',requestId:id});}catch(e){const err={status:'error',requestId:id,message:'ABEMAタブへ接続できません。ABEMAタブを再読み込みしてから再試行してください。',updatedAt:Date.now()};await chrome.storage.local.set({historyLoadProgress:err});renderHistoryStatus(err);}};
 $('cancelHistory').onclick=async()=>{if(!historyTargetTabId){const tab=await findAbemaTab();historyTargetTabId=tab?.id||null;}if(historyTargetTabId)try{await chrome.tabs.sendMessage(historyTargetTabId,{source:'abema-comment-analyzer',type:'CANCEL_HISTORY_REQUEST',requestId:Date.now()});}catch(_){};};
 let commentRefreshTimer=null,commentRefreshRunning=false,commentRefreshPending=false;

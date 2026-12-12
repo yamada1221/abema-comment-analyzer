@@ -257,6 +257,81 @@
     });
   }
 
+  function timeRange(from, to) {
+    const lower = Number.isFinite(from) ? from : null, upper = Number.isFinite(to) ? to : null;
+    if (lower !== null && upper !== null) return lower <= upper ? IDBKeyRange.bound(lower, upper) : null;
+    if (lower !== null) return IDBKeyRange.lowerBound(lower);
+    if (upper !== null) return IDBKeyRange.upperBound(upper);
+    return undefined;
+  }
+
+  // Comments whose time is within [from, to], oldest first (#34). The dashboard reads
+  // only the windows it shows instead of the whole, never-pruned history.
+  async function getRange({ from = -Infinity, to = Infinity } = {}) {
+    await ready();
+    const range = timeRange(Number(from), Number(to));
+    if (range === null) return [];
+    return transaction('readonly', (store, done) => {
+      store.index('time').getAll(range).onsuccess = event => done(event.target.result.map(fromRecord));
+    });
+  }
+
+  // Total count and the oldest/newest comment time (ignoring records without a time).
+  async function bounds() {
+    await ready();
+    return transaction('readonly', (store, done) => {
+      const index = store.index('time'), result = { count: 0, oldest: 0, newest: 0 };
+      store.count().onsuccess = countEvent => {
+        result.count = countEvent.target.result;
+        index.openKeyCursor(IDBKeyRange.lowerBound(0, true)).onsuccess = first => {
+          result.oldest = first.target.result?.key || 0;
+          index.openKeyCursor(IDBKeyRange.lowerBound(0, true), 'prev').onsuccess = last => {
+            result.newest = last.target.result?.key || 0;
+            done(result);
+          };
+        };
+      };
+    });
+  }
+
+  // Reads the whole history in time order, page by page, inside one readonly
+  // transaction: a restore or clear cannot mix into the result, and a caller such as
+  // the transfer export never holds every record object at once. The callback must be
+  // synchronous (the transaction closes at the first await). Each record is read once:
+  // pages continue after the last time read, and when a page ends inside a run of equal
+  // times, the rest of that run is walked with a cursor from the last primary key.
+  async function forEachPage(callback, { pageSize = 5000 } = {}) {
+    await ready();
+    return transaction('readonly', (store, done, fail) => {
+      const index = store.index('time');
+      const guard = fn => (...args) => { try { fn(...args); } catch (error) { fail(error); } };
+      const emit = records => { if (records.length) callback(records.map(fromRecord)); };
+      const readPage = afterTime => {
+        const range = afterTime === null ? undefined : IDBKeyRange.lowerBound(afterTime, true);
+        index.getAll(range, pageSize).onsuccess = guard(event => {
+          const records = event.target.result;
+          emit(records);
+          if (records.length < pageSize) { done(); return; }
+          const last = records[records.length - 1];
+          drainEqualTime(last._t, last._k);
+        });
+      };
+      const drainEqualTime = (time, afterKey) => {
+        let batch = [];
+        index.openCursor(IDBKeyRange.only(time)).onsuccess = guard(event => {
+          const cursor = event.target.result;
+          if (!cursor) { emit(batch); readPage(time); return; }
+          if (cursor.primaryKey < afterKey) { cursor.continuePrimaryKey(time, afterKey); return; }
+          if (cursor.primaryKey === afterKey) { cursor.continue(); return; }
+          batch.push(cursor.value);
+          if (batch.length >= pageSize) { emit(batch); batch = []; }
+          cursor.continue();
+        });
+      };
+      readPage(null);
+    });
+  }
+
   async function stats() {
     await ready();
     return transaction('readonly', (store, done) => {
@@ -276,6 +351,6 @@
     DB_NAME, REVISION_KEY, HISTORY_LOCK, STORAGE_SCHEMA_VERSION, ANALYSIS_DAYS, ANALYSIS_LIMIT,
     keyOf, timeOf, ready, migrateFromStorageLocal,
     append, replaceAll, clear,
-    getAll, getRecent, getSince, lastSeq, getByUsers, find, stats
+    getAll, getRange, getRecent, getSince, lastSeq, bounds, forEachPage, getByUsers, find, stats
   };
 })(globalThis);
