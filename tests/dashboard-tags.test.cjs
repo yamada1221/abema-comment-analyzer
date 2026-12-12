@@ -55,7 +55,8 @@ async function dashboard(store, options = {}) {
   const w = dom.window;
   w.chrome = {
     storage: { local: store.local, onChanged: { addListener: listener => store.listeners.push(listener) } },
-    runtime: { getManifest: () => ({ version: '0.11.0' }), sendMessage: message => w.ABEMAModerationStore.apply(message) }
+    runtime: { getManifest: () => ({ version: '0.11.0' }), sendMessage: message => message.type === 'PREVIEW_LEARNING_CANDIDATES'
+      ? w.ABEMALearningPreview.preview(message.moderation, { force: message.force === true }) : w.ABEMAModerationStore.apply(message) }
   };
   Object.defineProperty(w.navigator, 'locks', { value: { request: store.lock } });
   w.HTMLCanvasElement.prototype.getContext = () => ({ clearRect() {}, fillRect() {}, fillText() {} });
@@ -63,7 +64,7 @@ async function dashboard(store, options = {}) {
   w.confirm = () => true;
   if (options.boundsRefreshMs) w.ABEMA_STORE_BOUNDS_REFRESH_MS = options.boundsRefreshMs;
   store.env.install(w);
-  for (const file of ['user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'comment-tools.js', 'auto-user-tags.js', 'tag-merge.js', 'dashboard-explorer.js', 'csv-export.js', 'dashboard.js']) w.eval(fs.readFileSync(path.join(root, file), 'utf8'));
+  for (const file of ['user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'comment-tools.js', 'auto-user-tags.js', 'tag-merge.js', 'learning-preview.js', 'dashboard-explorer.js', 'csv-export.js', 'dashboard.js']) w.eval(fs.readFileSync(path.join(root, file), 'utf8'));
   await w.ABEMADashboardReady;
   await settle();
   assert.equal(w.document.getElementById('versionInfo').textContent, 'v0.11.0 / 保存形式 7');
@@ -239,7 +240,7 @@ test('select and revoke one comment, retain it after history expiry, and transfe
     assert.deepEqual(store.state.moderationSettings,initialSettings);
     assert.equal(w.document.activeElement.dataset.learncomment,'0');
     assert.equal(w.document.querySelector('[data-learncomment]').textContent,'学習指定を解除');
-    let exported;w.download=(_name,text)=>exported=JSON.parse(text);
+    let exported;w.download=(_name,text)=>exported=JSON.parse([].concat(text).join(''));
     await w.exportTransfer();
     assert.equal(exported.schemaVersion,6);assert.equal(exported.data.learningSelectedSamples.samples.length,1);
     await store.local.set({comments:[]});await settle();
@@ -328,7 +329,7 @@ test('upgrade, edit, filter, refresh, export and expiry preserve user data', asy
     assert.equal(el('userTagsInput').value, '編集中');
     await el('resetUserTags').onclick();
     const downloads = [];
-    w.download = (name, text, type) => downloads.push({ name, text, type });
+    w.download = (name, text, type) => downloads.push({ name, text: [].concat(text).join(''), type });
     el('exportJson').onclick();
     assert.deepEqual(JSON.parse(downloads.at(-1).text).find(c => c.userId === 'user-a').userTags, ['要観察', '定型文']);
     el('exportCsv').onclick();
@@ -464,7 +465,7 @@ test('transfer preserves inactive selections and memory while the destination co
     page.w.selectUser('user-a');
     assert.ok(page.el('detailComments').querySelector('[data-learncomment]').disabled);
     let backup;
-    page.w.download = (_, text) => { backup = JSON.parse(text); };
+    page.w.download = (_, text) => { backup = JSON.parse([].concat(text).join('')); };
     await page.w.exportTransfer();
     assert.equal(backup.data.learningSelectedSamples.samples.length, 201);
     assert.equal(backup.data.learningMemory.samples.length, 201);
@@ -530,7 +531,7 @@ test('old auto-start settings retain the custom program while new daily presets 
     assert.deepEqual(store.state.autoProgramSettings.days, [1, 3]);
     assert.equal(store.state.autoProgramSettings.keyword, oldSettings.keyword);
     let exported;
-    page.w.download = (_name, text) => { exported = JSON.parse(text); };
+    page.w.download = (_name, text) => { exported = JSON.parse([].concat(text).join('')); };
     await page.w.exportTransfer();
     assert.deepEqual(exported.data.autoProgramSettings, store.state.autoProgramSettings);
     const saved = clone(store.state.autoProgramSettings);
@@ -548,7 +549,7 @@ test('complete backups round-trip settings while malformed envelopes leave stora
     await store.local.set({ lastCommentAt: null, learningMemory: null,
       learningAutoMutedUsers: [], analysisWindowMinutes: 1440 });
     let payload;
-    page.w.download = (_name, text) => { payload = JSON.parse(text); };
+    page.w.download = (_name, text) => { payload = JSON.parse([].concat(text).join('')); };
     await page.w.exportTransfer();
     await page.w.importTransferFile({ text: async () => JSON.stringify(payload) });
     assert.match(page.el('transferStatus').textContent, /引継ぎ完了/);
@@ -616,7 +617,7 @@ test('learning memory survives transfer and old backups; imports remove ineligib
   const page=await dashboard(store);
   try {
     let payload;
-    page.w.download=(_name,text)=>{payload=JSON.parse(text);};
+    page.w.download=(_name,text)=>{payload=JSON.parse([].concat(text).join(''));};
     await page.w.exportTransfer();
     assert.equal(payload.data.learningMemory.samples.length,1);
     await store.local.set({learningMemory:{version:1,samples:[]}});
@@ -660,7 +661,7 @@ test('cancel filtered automatic mutes, preserve unrelated users, reject stale re
     assert.equal(stale.count,0);
     const repeat=await page.w.ABEMAModerationStore.apply({type:'REVOKE_AUTO_MUTE',userIds:['target']});
     assert.equal(repeat.count,0);
-    let payload;page.w.download=(_name,text)=>payload=JSON.parse(text);await page.w.exportTransfer();
+    let payload;page.w.download=(_name,text)=>payload=JSON.parse([].concat(text).join(''));await page.w.exportTransfer();
     assert.equal(payload.data.autoMuteLog.filter(x=>x.revokedAt).length,2);
     assert.deepEqual(payload.data.moderationSettings.whitelistUsers,['target']);
   } finally {page.close();}
@@ -699,7 +700,7 @@ test('browse earlier days and a fixed JST time without incoming comments moving 
     await store.local.set({comments:[...store.state.comments,{id:'incoming',userId:'new',message:'later',createdAtMs:latest+60000}]});await settle();
     assert.equal(page.el('total').textContent,'1');
     assert.match(page.el('detailComments').textContent,/earlier day/);
-    let exported;page.w.download=(_name,text)=>exported=JSON.parse(text);
+    let exported;page.w.download=(_name,text)=>exported=JSON.parse([].concat(text).join(''));
     page.el('exportJson').onclick();assert.equal(exported[0].id,'old');
   } finally {page.close();}
 });
@@ -717,7 +718,7 @@ test('comment search isolates matching posts, escapes markup, and paginates with
     assert.equal(page.el('commentResults').querySelector('img'),null);
     assert.ok(page.el('commentResults').querySelector('mark'));
     page.el('commentNext').onclick();assert.equal(page.el('commentResults').querySelectorAll('article').length,4);
-    let exported;page.w.download=(_name,text)=>exported=JSON.parse(text);
+    let exported;page.w.download=(_name,text)=>exported=JSON.parse([].concat(text).join(''));
     page.el('exportCommentResults').onclick();assert.equal(exported.length,104);
     assert.ok(exported.every(c=>c.message.toLowerCase().includes('xx')));
   } finally {page.close();}
@@ -736,7 +737,7 @@ test('automatic user tags integrate with existing tags, search, exports and tran
     page.el('commentTagFilter').value='指定語';page.el('commentTagFilter').onchange();
     assert.equal(page.el('commentResults').querySelectorAll('article').length,1);
     assert.match(page.el('commentResults').textContent,/test A/);
-    let exported;page.w.download=(_name,text)=>exported=JSON.parse(text);await page.w.exportTransfer();
+    let exported;page.w.download=(_name,text)=>exported=JSON.parse([].concat(text).join(''));await page.w.exportTransfer();
     assert.equal(exported.data.autoTagSettings.rules[0].tag,'指定語');
     await page.w.importTransferFile({text:async()=>JSON.stringify({format:'abema-comment-analyzer-transfer',schemaVersion:4,data:{mutedUsers:[]}})});
     assert.equal(store.state.autoTagSettings.rules[0].tag,'指定語');
@@ -758,7 +759,7 @@ test('legacy rules migrate and removing an automatic tag survives capture, reloa
     await store.local.set({comments:[...store.state.comments,{id:'new',userId:'user-a',message:'test A?',createdAtMs:Date.now()}]});
     await settle();await page.w.ABEMAAutoUserTags.refresh();
     assert.deepEqual(store.state.userTags['user-a'],['identity']);
-    let payload;page.w.download=(_name,text)=>payload=JSON.parse(text);await page.w.exportTransfer();
+    let payload;page.w.download=(_name,text)=>payload=JSON.parse([].concat(text).join(''));await page.w.exportTransfer();
     assert.deepEqual(payload.data.autoTagExclusions,{'user-a':['指定語']});
     await page.w.importTransferFile({text:async()=>JSON.stringify(payload)});
     assert.deepEqual(store.state.userTags['user-a'],['identity']);
@@ -782,7 +783,7 @@ test('tag filters combine with comment-level search and include tags in search e
     page.el('commentQuery').value='test A';page.el('commentTarget').onchange();
     assert.equal(page.el('commentResults').querySelectorAll('article').length,1);
     assert.doesNotMatch(page.el('commentResults').textContent,/unrelated/);
-    let exported;page.w.download=(_name,text)=>exported=JSON.parse(text);page.el('exportCommentResults').onclick();
+    let exported;page.w.download=(_name,text)=>exported=JSON.parse([].concat(text).join(''));page.el('exportCommentResults').onclick();
     assert.equal(exported.length,1);assert.deepEqual(exported[0].userTags,['指定語']);
     assert.equal('autoLabels' in exported[0],false);
     page.el('autoTagsEnabled').checked=false;await page.el('saveAutoTags').onclick();
@@ -813,7 +814,7 @@ test('emoji settings default off and round-trip with exclusions and existing set
     assert.equal(store.state.moderationSettings.emojiCount,4);
     assert.equal(store.state.moderationSettings.emojiWindowSec,180);
     assert.deepEqual(store.state.moderationSettings.ngWords,['existing']);
-    let exported;page.w.download=(_name,text)=>exported=JSON.parse(text);await page.w.exportTransfer();
+    let exported;page.w.download=(_name,text)=>exported=JSON.parse([].concat(text).join(''));await page.w.exportTransfer();
     await page.w.importTransferFile({text:async()=>JSON.stringify(exported)});
     assert.equal(store.state.moderationSettings.emojiCount,4);
   }finally{page.close();}
@@ -968,7 +969,7 @@ test('valid comment metadata and legacy minimal comments round-trip without bein
     assert.equal(page.el('total').textContent, '2');
     assert.equal(page.el('commentChannel').options[1].value, comments[1].pageUrl);
     let exported;
-    page.w.download = (_name, text) => { exported = JSON.parse(text); };
+    page.w.download = (_name, text) => { exported = JSON.parse([].concat(text).join('')); };
     await page.w.exportTransfer();
     assert.deepEqual(exported.data.comments, comments);
     assert.doesNotMatch(page.el('commentResults').innerHTML, /<b>literal text<\/b>/);
@@ -982,7 +983,7 @@ test('moderation settings saved from oversized inputs remain restorable from the
       'learningMinComments', 'learningMinMutedUsers']) page.el(key).value = '999999';
     await page.el('saveModeration').onclick();
     let backup;
-    page.w.download = (_name, text) => { backup = JSON.parse(text); };
+    page.w.download = (_name, text) => { backup = JSON.parse([].concat(text).join('')); };
     await page.w.exportTransfer();
     await page.w.importTransferFile({ text: async () => JSON.stringify(backup) });
     assert.match(page.el('transferStatus').textContent, /引継ぎ完了/);
@@ -1063,7 +1064,7 @@ test('after a save the dashboard reads only the new records; restore or clear re
   } finally { page.close(); }
 });
 
-test('the dashboard loads only the shown 30-day windows and reloads when the anchor moves', async () => {
+test('the dashboard reads only the period it shows and reloads when the anchor or window moves', async () => {
   const day = 86400000, now = Date.now();
   const store = fixture(data => ({ ...data, comments: [
     { id: 'ancient', userId: 'user-a', message: '60日前', createdAtMs: now - 60 * day },
@@ -1081,17 +1082,18 @@ test('the dashboard loads only the shown 30-day windows and reloads when the anc
     assert.deepEqual(read, ['recent'], 'history older than the windows is not read');
     // The summary still describes the whole stored history.
     assert.match(el('availableSpan').textContent, /\/ 2件 \//);
-    // Browsing an earlier anchor reads that window (and keeps the last 30 days).
+    // Browsing an earlier anchor reads only that period (learned-mute candidates come
+    // from the service worker, so the last 30 days are not read as well).
     read = [];
     el('historyAnchor').value = new Date(now - 60 * day + 9 * 3600000 + 60000).toISOString().slice(0, 16);
     await el('applyWindow').onclick(); await settle();
-    assert.deepEqual(read.sort(), ['ancient', 'recent']);
+    assert.deepEqual(read, ['ancient']);
     assert.equal(el('total').textContent, '1');
     assert.match(el('detailComments').textContent + el('usersBody').textContent, /user-a/);
     // A transfer export still contains every comment, in time order, read in pages.
     w.ABEMACommentStore.getAll = getAll;
     let exported;
-    w.download = (_name, text) => { exported = JSON.parse(text); };
+    w.download = (_name, text) => { exported = JSON.parse([].concat(text).join('')); };
     await w.exportTransfer();
     assert.deepEqual(exported.data.comments.map(c => c.id), ['ancient', 'recent']);
     assert.match(el('transferStatus').textContent, /コメント 2件/);
@@ -1128,5 +1130,84 @@ test('re-saving the newest comment with an earlier time reloads the window it mo
     // The newest comment is now 120 days ago; the latest 60 minutes before it hold both.
     assert.equal(el('total').textContent, '2');
     assert.match(el('availableSpan').textContent, /\/ 2件 \//);
+  } finally { page.close(); }
+});
+
+test('a one-hour view reads one hour; widening the window reads more', async () => {
+  const now = Date.now();
+  const comments = [
+    { id: 'hours-ago', userId: 'user-a', message: '3時間前', createdAtMs: now - 3 * 3600000 },
+    { id: 'recent', userId: 'user-b', message: '最近', createdAtMs: now - 1000 }
+  ];
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    assert.equal(el('total').textContent, '1');
+    let read = [];
+    const getRange = w.ABEMACommentStore.getRange;
+    w.ABEMACommentStore.getRange = async (...args) => { const out = await getRange(...args); read.push(...out.map(c => c.id)); return out; };
+    // A restore reloads the period on screen: one hour, so one comment is read.
+    await store.local.set({ comments }); await settle(); await settle();
+    assert.deepEqual(read, ['recent']);
+    read = [];
+    await el('showAllHistory').onclick(); await settle();
+    assert.deepEqual(read.sort(), ['hours-ago', 'recent']);
+    assert.equal(el('total').textContent, '2');
+  } finally { page.close(); }
+});
+
+test('period exports are built from parts: one JSON object or CSV row per part', async () => {
+  const now = Date.now();
+  const store = fixture(data => ({ ...data, comments: [
+    { id: 'p1', userId: 'user-a', message: 'ドル記号 $& と $1 とカンマ,改行\nを含む', createdAtMs: now - 2000 },
+    { id: 'p2', userId: 'user-b', message: '=SUM(1)', createdAtMs: now - 1000 }
+  ] }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    const downloads = [];
+    w.download = (name, content, type) => downloads.push({ name, content, type });
+    el('exportJson').onclick();
+    el('exportCsv').onclick();
+    await w.exportTransfer();
+    const [json, csv, transfer] = downloads;
+    assert.ok(Array.isArray(json.content) && Array.isArray(csv.content) && Array.isArray(transfer.content));
+    const rows = JSON.parse(json.content.join(''));
+    assert.deepEqual(rows.map(c => c.id), ['p1', 'p2']);
+    assert.equal(rows[0].message, 'ドル記号 $& と $1 とカンマ,改行\nを含む');
+    assert.equal(json.content.length, 4, '[ + one part per comment + ]');
+    assert.equal(csv.content.length, 3, 'header + one part per row');
+    assert.equal(csv.content.join(''), w.ABEMACsvExport.document(rows.map(c => [
+      new Date(c.createdAtMs).toISOString(), c.userId, c.message, c.pageTitle, JSON.stringify(c.userTags)])));
+    assert.match(csv.content[2], /"'=SUM\(1\)"/);
+    const backup = JSON.parse(transfer.content.join(''));
+    assert.deepEqual(backup.data.comments.map(c => c.message), [rows[0].message, '=SUM(1)']);
+    assert.equal(backup.schemaVersion, 6);
+  } finally { page.close(); }
+});
+
+test('the dashboard never reads the learning memory snapshot itself; candidates come from the worker', async () => {
+  const store = fixture(data => ({ ...data, moderationSettings: { learningEnabled: true } }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    let snapshotReads = 0, previews = 0;
+    const withLock = w.ABEMALearningMemoryStore.withLock;
+    w.ABEMALearningMemoryStore.withLock = (...args) => { snapshotReads++; return withLock(...args); };
+    w.chrome.runtime.sendMessage = async message => {
+      if (message.type === 'PREVIEW_LEARNING_CANDIDATES') {
+        previews++;
+        return { ok: true, ready: true, mode: 'muted-users', trainingUsers: 3, normalUsers: 5, candidateCount: 1,
+          candidates: [{ userId: 'user-b', score: 0.5, commentCount: 2, patterns: [] }] };
+      }
+      return { ok: true };
+    };
+    // A change to the examples asks for fresh candidates (and reloads the page data).
+    await store.local.set({ learningSelectedSamples: { version: 1, samples: [] } }); await settle(); await settle();
+    await w.load(false); await settle();
+    assert.equal(snapshotReads, 0);
+    assert.ok(previews >= 1);
+    assert.match(el('learningStatus').textContent, /候補 1人/);
   } finally { page.close(); }
 });
