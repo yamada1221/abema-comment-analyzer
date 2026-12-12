@@ -57,7 +57,9 @@ test('review ZIP installs as a real extension with opt-in and linked guidance',
         return toggle && !toggle.disabled && toggle.textContent === '記録を開始';
       });
       assert.match(await popup.locator('#captureDisclosure').innerText(), /コメント本文・投稿者ID/);
-      assert.match(await popup.locator('#network').innerText(), /記録OFF中/);
+      // The status line and the network diagnostics are no longer shown to users.
+      assert.equal(await popup.locator('#network').count(), 0);
+      assert.equal(await popup.locator('#status').count(), 0);
 
       // Deletion is explicitly two-step and never removes tags, mutes or settings.
       await writeStorage(worker, {

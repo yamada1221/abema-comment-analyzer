@@ -1267,3 +1267,35 @@ test('the dashboard never reads the learning memory snapshot itself; candidates 
     assert.match(el('learningStatus').textContent, /候補 1人/);
   } finally { page.close(); }
 });
+
+test('refreshes after new comments keep the window being edited and a text selection', async () => {
+  const now = Date.now();
+  const store = fixture(data => ({ ...data, comments: [{ id: 'a1', userId: 'user-a', message: 'コピーしたい本文', createdAtMs: now - 2000 }] }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    assert.equal(el('total').textContent, '1');
+    // The user starts typing "2" hours but has not pressed apply yet.
+    el('windowValue').value = '2'; el('windowUnit').value = '60';
+    // The user selects comment text to copy.
+    const range = w.document.createRange();
+    range.selectNodeContents(w.document.querySelector('main'));
+    w.document.getSelection().removeAllRanges(); w.document.getSelection().addRange(range);
+    await w.ABEMACommentStore.append([{ id: 'a2', userId: 'user-b', message: '新着', createdAtMs: now - 1000 }]);
+    // Another page changes tags (a full reload without forms), too.
+    await store.local.set({ userTags: { 'user-b': ['新着'] } });
+    await new Promise(resolve => setTimeout(resolve, 2500)); await settle();
+    assert.equal(el('windowValue').value, '2', 'the edited value is kept');
+    assert.equal(el('windowUnit').value, '60');
+    assert.equal(el('total').textContent, '1', 'no redraw while text is selected');
+    // Once the selection is gone, the held redraw happens.
+    w.document.getSelection().removeAllRanges();
+    w.document.dispatchEvent(new w.Event('selectionchange')); await settle();
+    assert.equal(el('total').textContent, '2');
+    // Applying the edited window saves it and keeps the controls on it.
+    await el('applyWindow').onclick(); await settle();
+    assert.equal(store.state.analysisWindowMinutes, 120);
+    await w.load(false); await settle();
+    assert.equal(el('windowValue').value, '2');
+  } finally { page.close(); }
+});
