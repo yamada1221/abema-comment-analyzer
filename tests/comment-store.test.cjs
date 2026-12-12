@@ -200,3 +200,21 @@ test('simultaneous writers in different contexts allocate disjoint persisted cur
   assert.equal(later.comments.length, 1);
   assert.equal(later.lastSeq, Math.max(a.lastSeq, b.lastSeq));
 });
+
+test('getRange, bounds and forEachPage read windows and pages in time order', async () => {
+  const now = Date.now();
+  const store = origin().context();
+  await store.ready();
+  await store.append([comment('old', 'u', now - 60 * DAY), { userId: 'u', message: 'no time' },
+    ...Array.from({ length: 7 }, (_, i) => comment(`same${i}`, 'u', now - 1000)), comment('new', 'v', now)]);
+  assert.deepEqual(plain(await store.getRange({ from: now - DAY })).map(c => c.id), [...Array.from({ length: 7 }, (_, i) => `same${i}`), 'new']);
+  assert.deepEqual(plain(await store.getRange({ from: now - 90 * DAY, to: now - 30 * DAY })).map(c => c.id), ['old']);
+  assert.deepEqual(plain(await store.getRange({ from: now, to: now - 1 })), []);
+  assert.deepEqual(plain(await store.bounds()), { count: 10, oldest: now - 60 * DAY, newest: now });
+  // Pages of 3 with seven equal times still return every record once, oldest first.
+  const pages = [];
+  await store.forEachPage(page => { pages.push(plain(page).map(c => c.id ?? c.message)); }, { pageSize: 3 });
+  assert.deepEqual(pages.flat(), plain(await store.getAll()).map(c => c.id ?? c.message));
+  assert.ok(pages.length > 1);
+  assert.deepEqual(plain(await origin().context().bounds()), { count: 0, oldest: 0, newest: 0 });
+});

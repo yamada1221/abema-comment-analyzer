@@ -257,6 +257,67 @@
     });
   }
 
+  function timeRange(from, to) {
+    const lower = Number.isFinite(from) ? from : null, upper = Number.isFinite(to) ? to : null;
+    if (lower !== null && upper !== null) return lower <= upper ? IDBKeyRange.bound(lower, upper) : null;
+    if (lower !== null) return IDBKeyRange.lowerBound(lower);
+    if (upper !== null) return IDBKeyRange.upperBound(upper);
+    return undefined;
+  }
+
+  // Comments whose time is within [from, to], oldest first (#34). The dashboard reads
+  // only the windows it shows instead of the whole, never-pruned history.
+  async function getRange({ from = -Infinity, to = Infinity } = {}) {
+    await ready();
+    const range = timeRange(Number(from), Number(to));
+    if (range === null) return [];
+    return transaction('readonly', (store, done) => {
+      store.index('time').getAll(range).onsuccess = event => done(event.target.result.map(fromRecord));
+    });
+  }
+
+  // Total count and the oldest/newest comment time (ignoring records without a time).
+  async function bounds() {
+    await ready();
+    return transaction('readonly', (store, done) => {
+      const index = store.index('time'), result = { count: 0, oldest: 0, newest: 0 };
+      store.count().onsuccess = countEvent => {
+        result.count = countEvent.target.result;
+        index.openKeyCursor(IDBKeyRange.lowerBound(0, true)).onsuccess = first => {
+          result.oldest = first.target.result?.key || 0;
+          index.openKeyCursor(IDBKeyRange.lowerBound(0, true), 'prev').onsuccess = last => {
+            result.newest = last.target.result?.key || 0;
+            done(result);
+          };
+        };
+      };
+    });
+  }
+
+  // Reads the whole history in time order, page by page (one short transaction each),
+  // so a caller such as the transfer export never holds every record object at once.
+  // Pages continue from the last time read; records already seen at that exact time are
+  // skipped, and the page grows with them so many equal times still make progress.
+  async function forEachPage(callback, { pageSize = 5000 } = {}) {
+    await ready();
+    let afterTime = null, seenAtTime = new Set();
+    for (;;) {
+      const limit = pageSize + seenAtTime.size;
+      const records = await transaction('readonly', (store, done) => {
+        const range = afterTime === null ? undefined : IDBKeyRange.lowerBound(afterTime);
+        store.index('time').getAll(range, limit).onsuccess = event => done(event.target.result);
+      });
+      const fresh = records.filter(r => !(r._t === afterTime && seenAtTime.has(r._k)));
+      if (!fresh.length) return;
+      const lastTime = fresh[fresh.length - 1]._t;
+      if (lastTime !== afterTime) seenAtTime = new Set();
+      for (const r of fresh) if (r._t === lastTime) seenAtTime.add(r._k);
+      afterTime = lastTime;
+      await callback(fresh.map(fromRecord));
+      if (records.length < limit) return;
+    }
+  }
+
   async function stats() {
     await ready();
     return transaction('readonly', (store, done) => {
@@ -276,6 +337,6 @@
     DB_NAME, REVISION_KEY, HISTORY_LOCK, STORAGE_SCHEMA_VERSION, ANALYSIS_DAYS, ANALYSIS_LIMIT,
     keyOf, timeOf, ready, migrateFromStorageLocal,
     append, replaceAll, clear,
-    getAll, getRecent, getSince, lastSeq, getByUsers, find, stats
+    getAll, getRange, getRecent, getSince, lastSeq, bounds, forEachPage, getByUsers, find, stats
   };
 })(globalThis);
