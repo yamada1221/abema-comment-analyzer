@@ -134,20 +134,43 @@ async function changeSelectedLearningComment(commentKey, remove = false) {
 
 // Candidates come from the service worker, which analyses the last 30 days itself, so
 // the dashboard only reads the period it shows (#34). No mute is applied by asking.
-let learningRequest=null;
-function renderLearningCandidates(settings,force=false) {
-  const box=$('learningCandidates'),status=$('learningStatus'),cfg={...DEFAULT_MODERATION,...(settings||{})};
-  if(!cfg.learningEnabled){learningResult=null;box.innerHTML='';status.textContent='学習型ミュートは無効です。指定したコメントは保存されています。';return;}
-  // learningLastRun is reset to 0 when mutes, examples or the learning memory change.
-  const now=Date.now(),forced=force||learningLastRun===0;
-  if((forced||!learningResult||now-learningLastRun>=10000)&&!learningRequest){
-    learningLastRun=now;
-    learningRequest=Promise.resolve().then(()=>chrome.runtime.sendMessage({source:'abema-comment-analyzer',type:'PREVIEW_LEARNING_CANDIDATES',moderation:cfg,force:forced}))
-      .then(r=>{learningResult=r?.ok?r:{ready:false,reason:`学習型ミュートの分析に失敗しました: ${r?.error||'応答がありません'}`};},
-        e=>{learningResult={ready:false,reason:`学習型ミュートの分析に失敗しました: ${e.message||e}`};})
-      .finally(()=>{learningRequest=null;drawLearningCandidates(cfg);});
+let learningRequest = null, learningSettingsKey = '', learningInputVersion = 0;
+function clearLearningPreview() {
+  learningRequest = null;
+  learningResult = null;
+  learningLastRun = 0;
+}
+function renderLearningCandidates(settings, force = false) {
+  const box = $('learningCandidates'), status = $('learningStatus');
+  const cfg = {...DEFAULT_MODERATION, ...(settings || {})};
+  if (!cfg.learningEnabled) {
+    clearLearningPreview();
+    box.innerHTML = '';
+    status.textContent = '学習型ミュートは無効です。指定したコメントは保存されています。';
+    return;
   }
-  if(!learningResult){box.innerHTML='';status.textContent='学習型ミュートの候補を分析しています…';return;}
+  const key = JSON.stringify(cfg);
+  const forced = force || learningLastRun === 0 || key !== learningSettingsKey;
+  if (forced || (!learningRequest && (!learningResult || Date.now() - learningLastRun >= 10000))) {
+    if (forced) learningResult = null;
+    learningSettingsKey = key;
+    learningLastRun = Date.now();
+    const request = Promise.resolve().then(() => chrome.runtime.sendMessage({
+      source:'abema-comment-analyzer', type:'PREVIEW_LEARNING_CANDIDATES', moderation:cfg, force:forced
+    }));
+    learningRequest = request;
+    request.catch(error => ({error:String(error?.message || error)})).then(result => {
+      if (learningRequest !== request) return;
+      learningRequest = null;
+      learningResult = result?.ok ? result : {ready:false, reason:`学習型ミュートの分析に失敗しました: ${result?.error || '応答がありません'}`};
+      drawLearningCandidates(cfg);
+    });
+  }
+  if (!learningResult) {
+    box.innerHTML = '';
+    status.textContent = '学習型ミュートの候補を分析しています…';
+    return;
+  }
   drawLearningCandidates(cfg);
 }
 function drawLearningCandidates(cfg) {
@@ -456,7 +479,7 @@ function refreshStoredComments(){
 }
 // A different anchor needs a different window: reload it, then redraw.
 async function reloadCommentRange(){commentsResetVersion++;await refreshStoredComments();applyFilter();}
-async function load(renderForms=true){const d=await chrome.storage.local.get(['mutedUsers','learningAutoMutedUsers','analysisWindowMinutes','historyLoadProgress','commentPanelOpenStatus','moderationSettings','autoMuteLog','autoProgramSettings','autoProgramStatus','userTags','learningSelectedSamples','entitlement','autoTagSettings','backgroundCaptureStatus']);autoTagSettings=d.autoTagSettings;renderBackgroundCapture(d.backgroundCaptureStatus);entitlement=d.entitlement;learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(d.learningSelectedSamples);userTags=ABEMAUserTags.normalizeMap(d.userTags);mutedUsers=(d.mutedUsers||[]).map(String);learningAutoMutedUsers=(d.learningAutoMutedUsers||[]).map(String);windowMinutes=Math.min(MAX_WINDOW_MINUTES,Math.max(1,Number(d.analysisWindowMinutes)||60));syncControlsFromMinutes(windowMinutes);await refreshStoredComments();renderHistoryStatus(d.historyLoadProgress);renderCommentPanelOpenStatus(d.commentPanelOpenStatus);if(renderForms){renderModerationSettings(d.moderationSettings);renderAutoProgramSettings(d.autoProgramSettings);}renderAutoProgramStatus(d.autoProgramStatus);renderAutoMuteLog(d.autoMuteLog);renderSelectedLearningSamples();renderLearningCandidates(d.moderationSettings);applyFilter();}
+async function load(renderForms=true){const previewVersion=learningInputVersion;const d=await chrome.storage.local.get(['mutedUsers','learningAutoMutedUsers','analysisWindowMinutes','historyLoadProgress','commentPanelOpenStatus','moderationSettings','autoMuteLog','autoProgramSettings','autoProgramStatus','userTags','learningSelectedSamples','entitlement','autoTagSettings','backgroundCaptureStatus']);autoTagSettings=d.autoTagSettings;renderBackgroundCapture(d.backgroundCaptureStatus);entitlement=d.entitlement;learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(d.learningSelectedSamples);userTags=ABEMAUserTags.normalizeMap(d.userTags);mutedUsers=(d.mutedUsers||[]).map(String);learningAutoMutedUsers=(d.learningAutoMutedUsers||[]).map(String);windowMinutes=Math.min(MAX_WINDOW_MINUTES,Math.max(1,Number(d.analysisWindowMinutes)||60));syncControlsFromMinutes(windowMinutes);await refreshStoredComments();renderHistoryStatus(d.historyLoadProgress);renderCommentPanelOpenStatus(d.commentPanelOpenStatus);if(renderForms){renderModerationSettings(d.moderationSettings);renderAutoProgramSettings(d.autoProgramSettings);}renderAutoProgramStatus(d.autoProgramStatus);renderAutoMuteLog(d.autoMuteLog);renderSelectedLearningSamples();if(previewVersion===learningInputVersion)renderLearningCandidates(d.moderationSettings);applyFilter();}
 function applyFilter(){const anchor=analysisAnchor(),span=windowMinutes*60000;comments=storedComments.filter(c=>{const t=commentTime(c);return t&&anchor-t>=0&&anchor-t<=span;});render();}
 function groups(){const m=new Map();for(const c of comments){const u=String(c.userId||'unknown');if(!m.has(u))m.set(u,[]);m.get(u).push(c);}return[...m].map(([userId,list])=>({userId,list,count:list.length})).sort((a,b)=>b.count-a.count);}
 function avgGap(list){if(list.length<2)return'-';const t=list.map(commentTime).sort((a,b)=>a-b);let s=0;for(let i=1;i<t.length;i++)s+=t[i]-t[i-1];const sec=s/(t.length-1)/1000;return sec<60?`${sec.toFixed(1)}秒`:`${(sec/60).toFixed(1)}分`;}
@@ -561,7 +584,7 @@ $('refresh').onclick=()=>load();$('userSearch').oninput=()=>{userLimit=200;rende
     JSON.stringify(ABEMAUserTags.get(userTags,String(c.userId)))
   ]);
   download('abema-comments.csv',ABEMACsvExport.parts(values),'text/csv;charset=utf-8');
-};chrome.storage.onChanged.addListener((c,a)=>{if(a!=='local')return;if(c.entitlement||c.learningMemoryRevision||c.learningSelectedSamples)learningLastRun=0;const revision=c[ABEMACommentStore.REVISION_KEY]?.newValue;if(revision){if(revision.kind==='reset'){commentsResetVersion++;load(false);}else scheduleCommentRefresh();}if(c.entitlement||c.mutedUsers||c.learningAutoMutedUsers||c.autoMuteLog||c.userTags||c.learningMemoryRevision||c.learningSelectedSamples||c.autoTagSettings)load(false);if(c.moderationSettings)load(true);if(c.backgroundCaptureStatus)renderBackgroundCapture(c.backgroundCaptureStatus.newValue);if(c.autoProgramSettings)renderAutoProgramSettings(c.autoProgramSettings.newValue);if(c.autoProgramStatus)renderAutoProgramStatus(c.autoProgramStatus.newValue);if(c.historyLoadProgress)renderHistoryStatus(c.historyLoadProgress.newValue);if(c.commentPanelOpenStatus)renderCommentPanelOpenStatus(c.commentPanelOpenStatus.newValue);});
+};chrome.storage.onChanged.addListener((c,a)=>{if(a!=='local')return;if(c.entitlement||c.learningMemoryRevision||c.learningSelectedSamples||c.mutedUsers||c.learningAutoMutedUsers||c.moderationSettings||c.lastTransferImportAt){learningInputVersion++;clearLearningPreview();}const revision=c[ABEMACommentStore.REVISION_KEY]?.newValue;if(revision){if(revision.kind==='reset'){commentsResetVersion++;load(false);}else scheduleCommentRefresh();}if(c.lastTransferImportAt||c.entitlement||c.mutedUsers||c.learningAutoMutedUsers||c.autoMuteLog||c.userTags||c.learningMemoryRevision||c.learningSelectedSamples||c.autoTagSettings)load(false);if(c.moderationSettings)load(true);if(c.backgroundCaptureStatus)renderBackgroundCapture(c.backgroundCaptureStatus.newValue);if(c.autoProgramSettings)renderAutoProgramSettings(c.autoProgramSettings.newValue);if(c.autoProgramStatus)renderAutoProgramStatus(c.autoProgramStatus.newValue);if(c.historyLoadProgress)renderHistoryStatus(c.historyLoadProgress.newValue);if(c.commentPanelOpenStatus)renderCommentPanelOpenStatus(c.commentPanelOpenStatus.newValue);});
 
 let userTags = {};
 let tagEditorUser = null;

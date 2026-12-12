@@ -1187,6 +1187,62 @@ test('period exports are built from parts: one JSON object or CSV row per part',
   } finally { page.close(); }
 });
 
+test('invalidating an in-flight preview makes the next identical request read again', async () => {
+  const page = await dashboard(fixture(data => ({...data, moderationSettings:{learningEnabled:false}})));
+  try {
+    const {w} = page, settings = {learningEnabled:true};
+    let reads = 0;
+    const started = Promise.withResolvers(), resume = Promise.withResolvers();
+    w.ABEMACommentStore.getRecent = async () => {
+      if (++reads === 1) {
+        started.resolve();
+        await resume.promise;
+      }
+      return [];
+    };
+    const first = w.ABEMALearningPreview.preview(settings);
+    await started.promise;
+    w.ABEMALearningPreview.invalidate();
+    const second = w.ABEMALearningPreview.preview(settings, {force:true});
+    const third = w.ABEMALearningPreview.preview(settings);
+    resume.resolve();
+    await Promise.all([first, second, third]);
+    await w.ABEMALearningPreview.preview(settings);
+    assert.equal(reads, 2);
+  } finally { page.close(); }
+});
+
+test('late preview results cannot replace newer settings or re-enable a disabled preview', async () => {
+  const page = await dashboard(fixture(data => ({...data, moderationSettings:{learningEnabled:false}})));
+  try {
+    const {w, el} = page, pending = [];
+    w.chrome.runtime.sendMessage = () => {
+      const request = Promise.withResolvers();
+      pending.push(request);
+      return request.promise;
+    };
+    const settings = {learningEnabled:true};
+    w.renderLearningCandidates(settings);
+    await Promise.resolve();
+    w.renderLearningCandidates({...settings, learningMinMutedUsers:7});
+    await Promise.resolve();
+    assert.equal(pending.length, 2);
+    pending[1].resolve({ok:true, ready:false, reason:'new preview'});
+    await settle();
+    pending[0].resolve({ok:true, ready:false, reason:'obsolete preview'});
+    await settle();
+    assert.equal(el('learningStatus').textContent, 'new preview');
+
+    w.renderLearningCandidates(settings, true);
+    await Promise.resolve();
+    w.renderLearningCandidates({learningEnabled:false});
+    pending[2].reject(new Error('late rejection'));
+    await settle();
+    assert.match(el('learningStatus').textContent, /無効/);
+    assert.equal(el('learningCandidates').textContent, '');
+  } finally { page.close(); }
+});
+
 test('the dashboard never reads the learning memory snapshot itself; candidates come from the worker', async () => {
   const store = fixture(data => ({ ...data, moderationSettings: { learningEnabled: true } }));
   const page = await dashboard(store);

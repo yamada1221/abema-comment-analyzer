@@ -44,18 +44,23 @@
 
   // One computation at a time; identical settings within 10 s reuse the last answer.
   const MIN_INTERVAL_MS = 10000;
+  let generation = 0, runningGeneration = 0;
   let running = null, runningKey = '', lastKey = '', lastAt = 0, last = null;
   function preview(settings, { force = false } = {}) {
     const key = JSON.stringify(settings || {});
-    if (running && runningKey === key) return running;
+    if (running && runningKey === key && runningGeneration === generation) return running;
     if (!force && last && lastKey === key && Date.now() - lastAt < MIN_INTERVAL_MS) return Promise.resolve(last);
+    const version = generation;
     const run = (running || Promise.resolve()).catch(() => {}).then(() => compute(settings));
-    running = run; runningKey = key;
-    run.then(result => { last = result; lastKey = key; lastAt = Date.now(); }, () => {})
-      .finally(() => { if (running === run) { running = null; runningKey = ''; } });
+    running = run; runningKey = key; runningGeneration = version;
+    run.then(result => {
+      if (version === generation && running === run) {
+        last = result; lastKey = key; lastAt = Date.now();
+      }
+    }, () => {}).finally(() => { if (running === run) running = null; });
     return run;
   }
-  function invalidate() { last = null; }
+  function invalidate() { generation++; last = null; }
 
   root.ABEMALearningPreview = { compute, preview, invalidate, CANDIDATE_LIMIT };
 })(globalThis);
