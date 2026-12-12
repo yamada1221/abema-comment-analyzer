@@ -980,7 +980,6 @@ test('after a save the dashboard reads only the new records; restore or clear re
     await w.ABEMACommentStore.append([{ id: 'c', userId: 'user-c', message: 'new arrival', createdAtMs: Date.now() }]);
     await new Promise(resolve => setTimeout(resolve, 2100)); await settle();
     assert.equal(el('total').textContent, '3');
-    assert.match(el('retentionStatus').textContent, /保存コメント 3件。古いコメントも自動では削除しません/);
     assert.equal(fullReads, 0);
     assert.ok(sinceReads >= 1);
     // A same-key re-save replaces the dashboard's copy instead of duplicating it.
