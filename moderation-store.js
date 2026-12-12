@@ -1,7 +1,7 @@
 (() => {
-  const keys = ['mutedUsers', 'learningAutoMutedUsers', 'moderationSettings', 'autoMuteLog', 'learningMemory', 'learningSelectedSamples', 'entitlement'];
+  const keys = ['mutedUsers', 'learningAutoMutedUsers', 'moderationSettings', 'autoMuteLog', 'learningSelectedSamples', 'entitlement'];
   async function apply(command) {
-    return navigator.locks.request('abema-learning-memory', async () => {
+    return ABEMALearningMemoryStore.withLock(async store => {
       const selectedOperation = command.type === 'SELECT_LEARNING_COMMENT' || command.type === 'REMOVE_LEARNING_COMMENT';
       const d = await chrome.storage.local.get(keys);
       if (selectedOperation) {
@@ -32,8 +32,8 @@
         for (const uid of targets) { muted.delete(uid); learned.delete(uid); excluded.add(uid); }
         log = log.map(x => targets.has(String(x.userId)) && !x.revokedAt ? { ...x, revokedAt: now } : x);
         settings.whitelistUsers = [...excluded];
-        const learningMemory = ABEMACommentLearning.updateMemory(d.learningMemory, [], [...muted], [...learned, ...excluded], now, {entitlement:d.entitlement});
-        await chrome.storage.local.set({ mutedUsers: [...muted], learningAutoMutedUsers: [...learned], moderationSettings: settings, autoMuteLog: log, learningMemory, learningRebuildRequest: now });
+        const learningMemory = ABEMACommentLearning.updateMemory(await store.read(), [], [...muted], [...learned, ...excluded], now, {entitlement:d.entitlement});
+        await store.write(learningMemory, { mutedUsers: [...muted], learningAutoMutedUsers: [...learned], moderationSettings: settings, autoMuteLog: log, learningRebuildRequest: now });
         return { ok: true, count: targets.size };
       }
       if (command.type !== 'APPLY_AUTO_MUTE') throw new Error('Unknown moderation operation');
