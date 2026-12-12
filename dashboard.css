@@ -79,3 +79,5 @@ mark{background:#eac965;color:#201900;border-radius:2px}
 @media(max-width:600px){.explorer-controls .query-field{grid-column:1/-1}#userSearch{width:100%}.comment-heading{align-items:flex-start}.comment-heading time{flex-basis:100%}.comment-results{max-height:480px}.section-nav{gap:4px 14px}}
 
 @media(max-width:600px){.explorer-controls{grid-template-columns:repeat(2,minmax(0,1fr))}.explorer-controls .check-label{grid-column:1/-1}}
+
+.retention-status{margin:12px 0;padding:12px 16px;border:1px solid #3d454f;border-radius:10px;background:#18181b;line-height:1.6}.retention-status p{margin:0 0 4px}.retention-status a{color:#b4d9f3}.retention-warning{color:#ffd28a;font-weight:600}

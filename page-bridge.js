@@ -345,7 +345,7 @@
   function findVisibleLaterDialogButton() {
     const candidates = [];
     for (const button of document.querySelectorAll('button')) {
-      if (!(button instanceof HTMLButtonElement) || button.disabled || !isElementVisible(button)) continue;
+      if (!(button instanceof HTMLButtonElement) || !isElementVisible(button)) continue;
       const labels = [
         getText(button),
         button.getAttribute('aria-label') || '',
@@ -370,6 +370,7 @@
     const candidate = findVisibleLaterDialogButton();
     if (!candidate) return false;
     const { button, modal } = candidate;
+    if (button.disabled) return false;
     try {
       button.click();
     } catch (_) {
@@ -413,114 +414,74 @@
   }
 
   async function runOpenCommentPanel(requestId) {
-    emitCommentPanelStatus({
-      status: 'starting',
-      requestId,
-      message: 'コメント欄を確認しています…'
-    });
+    emitCommentPanelStatus({ status: 'starting', requestId, message: 'コメント欄を確認しています…' });
+    let dismissedLaterDialog = false;
+    let lastButton = null;
+    let clicked = false;
+    let retryAfterDialog = false;
 
-    let dismissedLaterDialog = await dismissBlockingLaterDialog();
-    if (dismissedLaterDialog) await wait(250);
-
-    if (isCommentPanelOpen()) {
-      scanVisibleComments();
-      emitCommentPanelStatus({
-        status: 'success',
-        requestId,
-        alreadyOpen: true,
-        dismissedLaterDialog,
-        message: dismissedLaterDialog ? '「後で」の案内を閉じました。コメント欄はすでに開いています。' : 'コメント欄はすでに開いています。'
-      });
-      return;
-    }
-
-    let candidate = null;
-    for (let attempt = 1; attempt <= 8; attempt++) {
-      if (attempt > 1 && await dismissBlockingLaterDialog()) {
-        dismissedLaterDialog = true;
-        await wait(250);
+    // Never click through a visible dialog. Recheck late-rendered and disabled controls.
+    for (let attempt = 1; attempt <= 12; attempt++) {
+      const blocking = findVisibleLaterDialogButton();
+      if (blocking) {
+        const dismissed = await dismissBlockingLaterDialog();
+        if (dismissed) {
+          dismissedLaterDialog = true;
+          await wait(250);
+        } else {
+          await wait(600);
+          continue;
+        }
+      }
+      if (isCommentPanelOpen()) {
+        scanVisibleComments();
+        emitCommentPanelStatus({ status: 'success', requestId, alreadyOpen: !clicked, dismissedLaterDialog,
+          message: dismissedLaterDialog ? '「後で」の案内を閉じて、コメント欄を確認しました。' : 'コメント欄はすでに開いています。' });
+        return;
       }
       revealPlayerControls();
       await wait(attempt === 1 ? 350 : 600);
-      candidate = findCommentOpenButton();
-      if (candidate) break;
-    }
-
-    if (!candidate) {
-      emitCommentPanelStatus({
-        status: 'error',
-        requestId,
-        message: 'コメント欄を開くボタンを見つけられませんでした。ABEMAの視聴画面を開いた状態で再試行してください。'
-      });
-      return;
-    }
-
-    const { button } = candidate;
-    const descriptor = describeCommentButton(button);
-    if (button.disabled) {
-      emitCommentPanelStatus({
-        status: 'error',
-        requestId,
-        button: descriptor,
-        message: 'コメントボタンは見つかりましたが、現在は無効になっています。'
-      });
-      return;
-    }
-
-    if (isCommentPanelOpen(button)) {
-      scanVisibleComments();
-      emitCommentPanelStatus({
-        status: 'success',
-        requestId,
-        alreadyOpen: true,
-        button: descriptor,
-        dismissedLaterDialog,
-        message: 'コメント欄はすでに開いています。'
-      });
-      return;
-    }
-
-    emitCommentPanelStatus({
-      status: 'clicking',
-      requestId,
-      button: descriptor,
-      message: 'コメントボタンを検出しました。開いています…'
-    });
-
-    try {
-      button.click();
-    } catch (error) {
-      emitCommentPanelStatus({
-        status: 'error',
-        requestId,
-        button: descriptor,
-        message: `コメントボタンのクリックに失敗しました: ${String(error?.message || error)}`
-      });
-      return;
-    }
-
-    for (let check = 1; check <= 12; check++) {
-      await wait(350);
-      scanVisibleComments();
+      // The page can insert the prompt while controls are being revealed.
+      if (findVisibleLaterDialogButton()) continue;
+      const candidate = findCommentOpenButton();
+      if (!candidate || candidate.button.disabled || !candidate.button.isConnected) continue;
+      const button = candidate.button;
+      lastButton = describeCommentButton(button);
       if (isCommentPanelOpen(button)) {
-        emitCommentPanelStatus({
-          status: 'success',
-          requestId,
-          alreadyOpen: false,
-          button: descriptor,
-          dismissedLaterDialog,
-          message: dismissedLaterDialog ? '「後で」の案内を閉じて、コメント欄を自動で開けました。' : 'コメント欄を自動で開けました。'
-        });
+        scanVisibleComments();
+        emitCommentPanelStatus({ status: 'success', requestId, alreadyOpen: true, button: lastButton, dismissedLaterDialog,
+          message: 'コメント欄はすでに開いています。' });
         return;
       }
+      emitCommentPanelStatus({ status: 'clicking', requestId, button: lastButton, message: 'コメント欄を開いています…' });
+      button.click();
+      clicked = true;
+      let dismissedAfterClick = false;
+      // Give an asynchronous open time to finish. A blind second click can close it.
+      for (let check = 0; check < 12; check++) {
+        await wait(350);
+        if (findVisibleLaterDialogButton()) {
+          if (await dismissBlockingLaterDialog()) {
+            dismissedLaterDialog = true;
+            dismissedAfterClick = true;
+          }
+        }
+        scanVisibleComments();
+        if (isCommentPanelOpen(button)) {
+          emitCommentPanelStatus({ status: 'success', requestId, alreadyOpen: false, button: lastButton, dismissedLaterDialog,
+            message: dismissedLaterDialog ? '「後で」の案内を閉じて、コメント欄を自動で開けました。' : 'コメント欄を自動で開けました。' });
+          return;
+        }
+      }
+      // Only retry a click if a dialog appeared after the first click and was closed.
+      if (dismissedAfterClick && !retryAfterDialog) {
+        retryAfterDialog = true;
+        continue;
+      }
+      break;
     }
-
-    emitCommentPanelStatus({
-      status: 'error',
-      requestId,
-      button: descriptor,
-      message: 'コメントボタンは押せましたが、コメント欄が開いたことを確認できませんでした。'
-    });
+    emitCommentPanelStatus({ status: 'error', requestId, button: lastButton, dismissedLaterDialog,
+      message: clicked ? 'コメント欄が開いたことを確認できませんでした。自動記録中は次の確認時に再試行します。' : '案内またはコメント欄を開くボタンを確認できませんでした。自動記録中は次の確認時に再試行します。' });
   }
 
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
