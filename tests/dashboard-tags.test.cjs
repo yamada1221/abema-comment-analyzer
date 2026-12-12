@@ -418,7 +418,7 @@ test('malformed transfers never overwrite any existing data', async t => {
   });
 });
 
-test('learning-memory imports enforce the 200-user x 40-comment maximum', async () => {
+test('learning-memory imports enforce the archive maximum of 1000 users and 40 samples each', async () => {
   const store = fixture(), page = await dashboard(store);
   try {
     const saved = clone(store.state);
@@ -427,7 +427,7 @@ test('learning-memory imports enforce the 200-user x 40-comment maximum', async 
     const transfer = {
       format: 'abema-comment-analyzer-transfer',
       schemaVersion: 6,
-      data: { learningMemory: { version: 1, samples: Array(8001).fill(one) } }
+      data: { learningMemory: { version: 1, samples: Array(41).fill(one) } }
     };
     let confirmation = false;
     page.w.confirm = () => { confirmation = true; return true; };
@@ -437,8 +437,48 @@ test('learning-memory imports enforce the 200-user x 40-comment maximum', async 
     assert.deepEqual(store.state, saved);
 
     // The writer's maximum legitimate number of samples remains supported.
-    transfer.data.learningMemory.samples.length = 8000;
+    transfer.data.learningMemory.samples = Array.from({length:40000}, (_, i) =>
+      ({...one, userId:String(Math.floor(i/40)), createdAtMs:one.createdAtMs - i}));
     assert.doesNotThrow(() => page.w.validateTransferData(transfer.data));
+    transfer.data.learningMemory.samples[0].userId = 'extra-user';
+    assert.throws(() => page.w.validateTransferData(transfer.data), /learningMemory/);
+  } finally { page.close(); }
+});
+
+test('transfer preserves inactive selections and memory while the destination controls its own limits', async () => {
+  const store = fixture(), page = await dashboard(store);
+  const now = Date.now();
+  const samples = Array.from({length:201}, (_, i) => ({commentId:'s' + i, userId:'u' + i, message:'sample',
+    createdAtMs:now-i, selectedAt:now}));
+  const data = { entitlement:'paid', learningSelectedSamples:{version:1, samples},
+    mutedUsers:samples.map(c => c.userId), learningMemory:{version:1, samples} };
+  try {
+    const restore = () => page.w.importTransferFile({text: async () =>
+      JSON.stringify({format:'abema-comment-analyzer-transfer', schemaVersion:6, data})});
+    await restore();
+    assert.equal(store.state.entitlement, undefined);
+    assert.equal(page.el('learningUserLimit').textContent, '200');
+    assert.match(page.el('learningSelectedCount').textContent, /200 \/ 200件（保存 201件）/);
+    assert.equal(store.state.learningMemory.samples.length, 201);
+    assert.equal(page.el('learningSelectedList').querySelectorAll('[data-selected-remove]').length, 201);
+    page.w.selectUser('user-a');
+    assert.ok(page.el('detailComments').querySelector('[data-learncomment]').disabled);
+    let backup;
+    page.w.download = (_, text) => { backup = JSON.parse(text); };
+    await page.w.exportTransfer();
+    assert.equal(backup.data.learningSelectedSamples.samples.length, 201);
+    assert.equal(backup.data.learningMemory.samples.length, 201);
+    assert.equal(Object.hasOwn(backup.data,'entitlement'), false);
+    await store.local.set({entitlement:'paid'}); await settle();
+    assert.match(page.el('learningSelectedCount').textContent, /201 \/ 1000/);
+    assert.equal(page.el('learningUserLimit').textContent, '1000');
+    assert.equal(page.el('detailComments').querySelector('[data-learncomment]').disabled, false);
+    data.entitlement = 'free';
+    await restore();
+    assert.equal(store.state.entitlement, 'paid');
+    await store.local.set({entitlement:'free'}); await settle();
+    await page.el('learningSelectedList').querySelector('[data-selected-remove="200"]').onclick();
+    assert.equal(store.state.learningSelectedSamples.samples.length, 200);
   } finally { page.close(); }
 });
 

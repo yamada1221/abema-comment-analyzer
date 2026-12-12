@@ -76,10 +76,25 @@ test('malformed and over-limit explicit examples are rejected, not truncated',()
   assert.throws(()=>model.addSelectedSample(undefined,post('bad','u','?!'),now));
   assert.throws(()=>model.addSelectedSample(undefined,post('bad','u','a'.repeat(4097)),now));
   let samples;
-  for(let i=0;i<model.MAX_SELECTED_SAMPLES;i++)samples=model.addSelectedSample(samples,post('id'+i,'u','文'+i),now);
+  for(let i=0;i<model.limits().selectedSamples;i++)samples=model.addSelectedSample(samples,post('id'+i,'u','文'+i),now);
   assert.equal(samples.samples.length,200);
   assert.throws(()=>model.addSelectedSample(samples,post('overflow','u','超過'),now),/200/);
   assert.equal(model.addSelectedSample(samples,post('id0','u','文0'),now).samples.length,200);
+});
+test('a plan switch changes active selections without dropping saved examples', () => {
+  const saved = {version:1, samples:Array.from({length:999}, (_, i) =>
+    ({...selected().samples[0], commentId:'paid' + i}))};
+  const full = model.addSelectedSample(saved, source, now, 'paid');
+  assert.equal(full.samples.length, 1000);
+  assert.throws(() => model.addSelectedSample(full, post('over','u','文'), now, 'paid'), /1000/);
+  for (const entitlement of [undefined, false, 'free', {}, 'unknown']) {
+    assert.equal(model.activeSelectedSamples(full, entitlement).samples.length, 200);
+    assert.throws(() => model.addSelectedSample(full, post('new','u','新規'), now, entitlement), /200/);
+    assert.equal(model.normalizeSelectedSamples(full).samples.length, 1000);
+  }
+  assert.equal(model.analyze([], [], [], {learningSelectedSamples:full}).selectedSamples, 200);
+  assert.equal(model.analyze([], [], [], {entitlement:'paid', learningSelectedSamples:full}).selectedSamples, 1000);
+  assert.throws(() => model.normalizeSelectedSamples({version:1, samples:[...full.samples, full.samples[0]]}));
 });
 test('HTML-looking text and unusual IDs remain literal sample data',()=>{
   const c=post('__proto__','__proto__','<img src=x onerror=alert(1)>');

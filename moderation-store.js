@@ -1,5 +1,5 @@
 (() => {
-  const keys = ['mutedUsers', 'learningAutoMutedUsers', 'moderationSettings', 'autoMuteLog', 'learningMemory', 'learningSelectedSamples'];
+  const keys = ['mutedUsers', 'learningAutoMutedUsers', 'moderationSettings', 'autoMuteLog', 'learningMemory', 'learningSelectedSamples', 'entitlement'];
   async function apply(command) {
     return navigator.locks.request('abema-learning-memory', async () => {
       const selectedOperation = command.type === 'SELECT_LEARNING_COMMENT' || command.type === 'REMOVE_LEARNING_COMMENT';
@@ -10,7 +10,7 @@
         if (command.type === 'SELECT_LEARNING_COMMENT') {
           const comment = await ABEMACommentStore.find(c => ABEMACommentLearning.selectedCommentKey(c) === command.commentKey);
           if (!comment) throw new Error('コメントが保存履歴にありません。画面を更新してから指定してください。');
-          next = ABEMACommentLearning.addSelectedSample(previous, comment);
+          next = ABEMACommentLearning.addSelectedSample(previous, comment, Date.now(), d.entitlement);
         } else {
           next = { version: 1, samples: previous.samples.filter(c => c.key !== command.commentKey) };
         }
@@ -32,7 +32,7 @@
         for (const uid of targets) { muted.delete(uid); learned.delete(uid); excluded.add(uid); }
         log = log.map(x => targets.has(String(x.userId)) && !x.revokedAt ? { ...x, revokedAt: now } : x);
         settings.whitelistUsers = [...excluded];
-        const learningMemory = ABEMACommentLearning.updateMemory(d.learningMemory, [], [...muted], [...learned, ...excluded]);
+        const learningMemory = ABEMACommentLearning.updateMemory(d.learningMemory, [], [...muted], [...learned, ...excluded], now, {entitlement:d.entitlement});
         await chrome.storage.local.set({ mutedUsers: [...muted], learningAutoMutedUsers: [...learned], moderationSettings: settings, autoMuteLog: log, learningMemory, learningRebuildRequest: now });
         return { ok: true, count: targets.size };
       }
@@ -49,7 +49,8 @@
               entry.evidence.windowSec !== windowSec) continue;
         }
         if (entry.learned) {
-          const selected = ABEMACommentLearning.normalizeSelectedSamples(d.learningSelectedSamples);
+          if (command.trainingUserLimit !== undefined && command.trainingUserLimit !== ABEMACommentLearning.limits(d.entitlement).trainingUsers) continue;
+          const selected = ABEMACommentLearning.activeSelectedSamples(d.learningSelectedSamples, d.entitlement);
           // A removed example or switched training mode must not let stale results re-mute.
           if (Boolean(selected.samples.length) !== (entry.source === 'selected-comments')) continue;
           if (selected.samples.length) {
