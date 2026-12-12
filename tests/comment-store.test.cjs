@@ -200,3 +200,61 @@ test('simultaneous writers in different contexts allocate disjoint persisted cur
   assert.equal(later.comments.length, 1);
   assert.equal(later.lastSeq, Math.max(a.lastSeq, b.lastSeq));
 });
+
+test('getRange, bounds and forEachPage read windows and pages in time order', async () => {
+  const now = Date.now();
+  const store = origin().context();
+  await store.ready();
+  await store.append([comment('old', 'u', now - 60 * DAY), { userId: 'u', message: 'no time' },
+    ...Array.from({ length: 7 }, (_, i) => comment(`same${i}`, 'u', now - 1000)), comment('new', 'v', now)]);
+  assert.deepEqual(plain(await store.getRange({ from: now - DAY })).map(c => c.id), [...Array.from({ length: 7 }, (_, i) => `same${i}`), 'new']);
+  assert.deepEqual(plain(await store.getRange({ from: now - 90 * DAY, to: now - 30 * DAY })).map(c => c.id), ['old']);
+  assert.deepEqual(plain(await store.getRange({ from: now, to: now - 1 })), []);
+  assert.deepEqual(plain(await store.bounds()), { count: 10, oldest: now - 60 * DAY, newest: now });
+  // Pages of 3 with seven equal times still return every record once, oldest first.
+  const pages = [];
+  await store.forEachPage(page => { pages.push(plain(page).map(c => c.id ?? c.message)); }, { pageSize: 3 });
+  assert.deepEqual(pages.flat(), plain(await store.getAll()).map(c => c.id ?? c.message));
+  assert.ok(pages.length > 1);
+  assert.deepEqual(plain(await origin().context().bounds()), { count: 0, oldest: 0, newest: 0 });
+});
+
+test('a paged read is one snapshot: a clear started meanwhile does not mix in', async () => {
+  const now = Date.now();
+  const store = origin().context();
+  await store.ready();
+  await store.append(Array.from({ length: 10 }, (_, i) => comment(`c${i}`, 'u', now + i)));
+  let cleared, ids = [];
+  await store.forEachPage(page => {
+    ids.push(...plain(page).map(c => c.id));
+    if (!cleared) cleared = store.clear();
+  }, { pageSize: 3 });
+  await cleared;
+  assert.deepEqual(ids, Array.from({ length: 10 }, (_, i) => `c${i}`));
+  assert.deepEqual(plain(await store.getAll()), []);
+});
+
+test('paging reads each record once, even through a long run of equal times', async () => {
+  const { IDBIndex } = require('fake-indexeddb');
+  const now = Date.now();
+  const store = origin().context();
+  await store.ready();
+  await store.append([comment('before', 'u', now - 1), ...Array.from({ length: 2000 }, (_, i) => comment(`same${String(i).padStart(4, '0')}`, 'u', now)), comment('after', 'u', now + 1)]);
+  const getAll = IDBIndex.prototype.getAll;
+  let fetched = 0;
+  IDBIndex.prototype.getAll = function (...args) {
+    const request = getAll.apply(this, args);
+    request.addEventListener('success', () => { fetched += request.result.length; });
+    return request;
+  };
+  const pages = [];
+  try {
+    await store.forEachPage(page => { pages.push(plain(page).map(c => c.id)); }, { pageSize: 100 });
+  } finally { IDBIndex.prototype.getAll = getAll; }
+  const ids = pages.flat();
+  assert.equal(ids.length, 2002);
+  assert.equal(new Set(ids).size, 2002);
+  assert.deepEqual(ids, plain(await store.getAll()).map(c => c.id));
+  assert.ok(pages.every(page => page.length <= 100));
+  assert.ok(fetched <= 2002, `getAll fetched ${fetched} records for 2002`);
+});

@@ -48,7 +48,7 @@ function storage(initial = {}) {
   };
 }
 
-async function dashboard(store) {
+async function dashboard(store, options = {}) {
   const dom = new JSDOM(fs.readFileSync(path.join(root, 'dashboard.html'), 'utf8'), {
     url: 'https://extension.test/dashboard.html', runScripts: 'outside-only'
   });
@@ -61,6 +61,7 @@ async function dashboard(store) {
   w.HTMLCanvasElement.prototype.getContext = () => ({ clearRect() {}, fillRect() {}, fillText() {} });
   w.HTMLElement.prototype.scrollIntoView = () => {};
   w.confirm = () => true;
+  if (options.boundsRefreshMs) w.ABEMA_STORE_BOUNDS_REFRESH_MS = options.boundsRefreshMs;
   store.env.install(w);
   for (const file of ['user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'comment-tools.js', 'auto-user-tags.js', 'tag-merge.js', 'dashboard-explorer.js', 'csv-export.js', 'dashboard.js']) w.eval(fs.readFileSync(path.join(root, file), 'utf8'));
   await w.ABEMADashboardReady;
@@ -1039,8 +1040,10 @@ test('after a save the dashboard reads only the new records; restore or clear re
   try {
     const { w, el } = page;
     let fullReads = 0, sinceReads = 0;
-    const getAll = w.ABEMACommentStore.getAll, getSince = w.ABEMACommentStore.getSince;
-    w.ABEMACommentStore.getAll = (...args) => { fullReads++; return getAll(...args); };
+    // Full reads go through getRange (windows only, #34); getAll is never used here.
+    const getAll = w.ABEMACommentStore.getAll, getRange = w.ABEMACommentStore.getRange, getSince = w.ABEMACommentStore.getSince;
+    w.ABEMACommentStore.getAll = () => { throw new Error('the dashboard must not read the whole history'); };
+    w.ABEMACommentStore.getRange = (...args) => { fullReads++; return getRange(...args); };
     w.ABEMACommentStore.getSince = (...args) => { sinceReads++; return getSince(...args); };
     // A capture in the service worker: append + an 'append' revision.
     await w.ABEMACommentStore.append([{ id: 'c', userId: 'user-c', message: 'new arrival', createdAtMs: Date.now() }]);
@@ -1055,6 +1058,75 @@ test('after a save the dashboard reads only the new records; restore or clear re
     // Clearing the history is a reset: reloaded at once, without waiting for the timer.
     await store.local.set({ comments: [] }); await settle();
     assert.equal(el('total').textContent, '0');
-    assert.equal(fullReads, 1);
+    assert.equal(fullReads, 1, 'one merged window: the last 30 days');
+    w.ABEMACommentStore.getAll = getAll;
+  } finally { page.close(); }
+});
+
+test('the dashboard loads only the shown 30-day windows and reloads when the anchor moves', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, comments: [
+    { id: 'ancient', userId: 'user-a', message: '60日前', createdAtMs: now - 60 * day },
+    { id: 'recent', userId: 'user-b', message: '最近', createdAtMs: now - 1000 }
+  ] }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    // Record what each reload reads; the dashboard must never read the whole history.
+    let read = [];
+    const getRange = w.ABEMACommentStore.getRange, getAll = w.ABEMACommentStore.getAll;
+    w.ABEMACommentStore.getRange = async (...args) => { const out = await getRange(...args); read.push(...out.map(c => c.id)); return out; };
+    w.ABEMACommentStore.getAll = () => { throw new Error('the dashboard must not read the whole history'); };
+    await el('showAllHistory').onclick(); await settle();
+    assert.deepEqual(read, ['recent'], 'history older than the windows is not read');
+    // The summary still describes the whole stored history.
+    assert.match(el('availableSpan').textContent, /\/ 2件 \//);
+    // Browsing an earlier anchor reads that window (and keeps the last 30 days).
+    read = [];
+    el('historyAnchor').value = new Date(now - 60 * day + 9 * 3600000 + 60000).toISOString().slice(0, 16);
+    await el('applyWindow').onclick(); await settle();
+    assert.deepEqual(read.sort(), ['ancient', 'recent']);
+    assert.equal(el('total').textContent, '1');
+    assert.match(el('detailComments').textContent + el('usersBody').textContent, /user-a/);
+    // A transfer export still contains every comment, in time order, read in pages.
+    w.ABEMACommentStore.getAll = getAll;
+    let exported;
+    w.download = (_name, text) => { exported = JSON.parse(text); };
+    await w.exportTransfer();
+    assert.deepEqual(exported.data.comments.map(c => c.id), ['ancient', 'recent']);
+    assert.match(el('transferStatus').textContent, /コメント 2件/);
+  } finally { page.close(); }
+});
+
+test('the stored-count summary settles after the last save, without another save', async () => {
+  const store = fixture(data => ({ ...data, comments: [] }));
+  const page = await dashboard(store, { boundsRefreshMs: 300 });
+  try {
+    const { w, el } = page;
+    assert.equal(el('availableSpan').textContent, '保存データなし');
+    await new Promise(resolve => setTimeout(resolve, 350));
+    // One save just after the summary was counted, then nothing else.
+    await w.ABEMACommentStore.append([{ id: 'only', userId: 'user-a', message: '1件', createdAtMs: Date.now() }]);
+    await new Promise(resolve => setTimeout(resolve, 2500)); await settle();
+    assert.match(el('availableSpan').textContent, /\/ 1件 \//);
+    assert.equal(el('total').textContent, '1');
+  } finally { page.close(); }
+});
+
+test('re-saving the newest comment with an earlier time reloads the window it moved to', async () => {
+  const day = 86400000, now = Date.now(), earlier = now - 120 * day;
+  const store = fixture(data => ({ ...data, comments: [
+    { id: 'earlier', userId: 'user-a', message: '120日前', createdAtMs: earlier },
+    { id: 'new', userId: 'user-b', message: '最新', createdAtMs: now }
+  ] }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    assert.equal(el('total').textContent, '1');
+    await w.ABEMACommentStore.append([{ id: 'new', userId: 'user-b', message: '修正', createdAtMs: earlier + 1000 }]);
+    await new Promise(resolve => setTimeout(resolve, 2500)); await settle();
+    // The newest comment is now 120 days ago; the latest 60 minutes before it hold both.
+    assert.equal(el('total').textContent, '2');
+    assert.match(el('availableSpan').textContent, /\/ 2件 \//);
   } finally { page.close(); }
 });
