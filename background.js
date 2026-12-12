@@ -574,12 +574,12 @@ setupAlarm();
 let learningMemoryQueue = Promise.resolve();
 function refreshLearningMemory() {
   learningMemoryQueue = learningMemoryQueue.catch(() => {}).then(() => navigator.locks.request('abema-learning-memory', async () => {
-    const d = await chrome.storage.local.get(['learningMemory', 'mutedUsers', 'learningAutoMutedUsers', 'moderationSettings']);
+    const d = await chrome.storage.local.get(['learningMemory', 'mutedUsers', 'learningAutoMutedUsers', 'moderationSettings', 'entitlement']);
     const cfg = d.moderationSettings || {};
     const excluded = [...(d.learningAutoMutedUsers || []), ...(cfg.whitelistUsers || [])].map(String);
     const sources = (d.mutedUsers || []).map(String).filter(id => !excluded.includes(id));
     const comments = cfg.learningEnabled ? await ABEMACommentStore.getByUsers(sources) : [];
-    const memory = ABEMACommentLearning.updateMemory(d.learningMemory, comments, d.mutedUsers, excluded);
+    const memory = ABEMACommentLearning.updateMemory(d.learningMemory, comments, d.mutedUsers, excluded, Date.now(), {entitlement:d.entitlement});
     if (JSON.stringify(memory) !== JSON.stringify(d.learningMemory)) await chrome.storage.local.set({ learningMemory: memory });
   }));
   learningMemoryQueue.catch(error => console.warn('[ABEMA] Learning memory save failed:', error));
@@ -591,7 +591,7 @@ const refreshLearningMemorySoon = ABEMACommentTools.coalesce(refreshLearningMemo
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
   const revision = changes[ABEMACommentStore.REVISION_KEY]?.newValue;
-  if (['mutedUsers', 'learningAutoMutedUsers', 'moderationSettings', 'lastTransferImportAt'].some(key => changes[key]) ||
+  if (['mutedUsers', 'learningAutoMutedUsers', 'moderationSettings', 'lastTransferImportAt', 'entitlement'].some(key => changes[key]) ||
       revision?.kind === 'reset') refreshLearningMemory();
   else if (revision) refreshLearningMemorySoon();
 });
@@ -601,21 +601,29 @@ refreshLearningMemory();
 // Content scripts cannot read the extension's IndexedDB, and one run in the worker on
 // the analysis window is cheaper than one per tab. Tabs ask; runs are single-flight.
 let learningAnalysisRun = null, learningAnalysisAt = 0, learningAnalysisLast = null;
+let limitVersion = 0, runningLimitVersion = 0;
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes.entitlement) { limitVersion++; learningAnalysisLast = null; }
+});
 const LEARNING_ANALYSIS_MIN_INTERVAL_MS = 10000;
 function runLearningAnalysis(moderation, pageTitle) {
-  if (learningAnalysisRun) return learningAnalysisRun;
+  if (learningAnalysisRun) {
+    if (runningLimitVersion === limitVersion) return learningAnalysisRun;
+    return learningAnalysisRun.catch(() => {}).then(() => runLearningAnalysis(moderation, pageTitle));
+  }
   // Several tabs ask after their saves; one run per 10 s answers all of them.
   if (learningAnalysisLast && Date.now() - learningAnalysisAt < LEARNING_ANALYSIS_MIN_INTERVAL_MS) return Promise.resolve(learningAnalysisLast);
+  runningLimitVersion = limitVersion;
   learningAnalysisRun = (async () => {
     const settings = moderation && typeof moderation === 'object' ? moderation : {};
     if (!settings.learningEnabled) return { ok: true, skipped: true };
     const [comments, data] = await Promise.all([
       ABEMACommentStore.getRecent(),
-      chrome.storage.local.get(['mutedUsers', 'learningAutoMutedUsers', 'learningMemory', 'learningSelectedSamples'])
+      chrome.storage.local.get(['mutedUsers', 'learningAutoMutedUsers', 'learningMemory', 'learningSelectedSamples', 'entitlement'])
     ]);
     const learnedAuto = (data.learningAutoMutedUsers || []).map(String);
     const result = ABEMACommentLearning.analyze(comments, (data.mutedUsers || []).map(String), settings.whitelistUsers || [],
-      { ...settings, learningMemory: data.learningMemory, learningSelectedSamples: data.learningSelectedSamples,
+      { ...settings, entitlement: data.entitlement, learningMemory: data.learningMemory, learningSelectedSamples: data.learningSelectedSamples,
         learningTrainingExcludedUsers: learnedAuto });
     const learningStatus = {
       ready: !!result.ready, reason: result.reason || '',
@@ -634,12 +642,15 @@ function runLearningAnalysis(moderation, pageTitle) {
         ...(candidate.evidence ? { evidence: candidate.evidence, source: candidate.source } : {})
       }));
       if (entries.length) {
-        const saved = await ABEMAModerationStore.apply({ source: SOURCE, type: 'APPLY_AUTO_MUTE', entries });
+        const saved = await ABEMAModerationStore.apply({ source: SOURCE, type: 'APPLY_AUTO_MUTE', entries,
+          trainingUserLimit: ABEMACommentLearning.limits(data.entitlement).trainingUsers });
         if (!saved?.ok) throw new Error(saved?.error || '学習型ミュートの保存に失敗しました');
         muted = saved.count || 0;
       }
     }
+    if (runningLimitVersion !== limitVersion) return {ok:true, skipped:true};
     await chrome.storage.local.set({ learningStatus });
+    if (runningLimitVersion !== limitVersion) return {ok:true, skipped:true};
     learningAnalysisAt = Date.now();
     return (learningAnalysisLast = { ok: true, ready: learningStatus.ready, candidates: learningStatus.candidateCount, muted });
   })();
