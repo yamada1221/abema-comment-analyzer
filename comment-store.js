@@ -294,28 +294,34 @@
     });
   }
 
-  // Reads the whole history in time order, page by page (one short transaction each),
-  // so a caller such as the transfer export never holds every record object at once.
-  // Pages continue from the last time read; records already seen at that exact time are
-  // skipped, and the page grows with them so many equal times still make progress.
+  // Reads the whole history in time order, page by page, inside one readonly
+  // transaction: a restore or clear cannot mix into the result, and a caller such as
+  // the transfer export never holds every record object at once. The callback must be
+  // synchronous (the transaction closes at the first await). Pages continue from the
+  // last time read; records already seen at that exact time are skipped, and the page
+  // grows with them so many equal times still make progress.
   async function forEachPage(callback, { pageSize = 5000 } = {}) {
     await ready();
-    let afterTime = null, seenAtTime = new Set();
-    for (;;) {
-      const limit = pageSize + seenAtTime.size;
-      const records = await transaction('readonly', (store, done) => {
+    return transaction('readonly', (store, done, fail) => {
+      const index = store.index('time');
+      const read = (afterTime, seenAtTime) => {
+        const limit = pageSize + seenAtTime.size;
         const range = afterTime === null ? undefined : IDBKeyRange.lowerBound(afterTime);
-        store.index('time').getAll(range, limit).onsuccess = event => done(event.target.result);
-      });
-      const fresh = records.filter(r => !(r._t === afterTime && seenAtTime.has(r._k)));
-      if (!fresh.length) return;
-      const lastTime = fresh[fresh.length - 1]._t;
-      if (lastTime !== afterTime) seenAtTime = new Set();
-      for (const r of fresh) if (r._t === lastTime) seenAtTime.add(r._k);
-      afterTime = lastTime;
-      await callback(fresh.map(fromRecord));
-      if (records.length < limit) return;
-    }
+        index.getAll(range, limit).onsuccess = event => {
+          try {
+            const records = event.target.result;
+            const fresh = records.filter(r => !(r._t === afterTime && seenAtTime.has(r._k)));
+            if (!fresh.length) { done(); return; }
+            const lastTime = fresh[fresh.length - 1]._t;
+            const seen = lastTime === afterTime ? seenAtTime : new Set();
+            for (const r of fresh) if (r._t === lastTime) seen.add(r._k);
+            callback(fresh.map(fromRecord));
+            if (records.length < limit) done(); else read(lastTime, seen);
+          } catch (error) { fail(error); }
+        };
+      };
+      read(null, new Set());
+    });
   }
 
   async function stats() {

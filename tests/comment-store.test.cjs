@@ -218,3 +218,18 @@ test('getRange, bounds and forEachPage read windows and pages in time order', as
   assert.ok(pages.length > 1);
   assert.deepEqual(plain(await origin().context().bounds()), { count: 0, oldest: 0, newest: 0 });
 });
+
+test('a paged read is one snapshot: a clear started meanwhile does not mix in', async () => {
+  const now = Date.now();
+  const store = origin().context();
+  await store.ready();
+  await store.append(Array.from({ length: 10 }, (_, i) => comment(`c${i}`, 'u', now + i)));
+  let cleared, ids = [];
+  await store.forEachPage(page => {
+    ids.push(...plain(page).map(c => c.id));
+    if (!cleared) cleared = store.clear();
+  }, { pageSize: 3 });
+  await cleared;
+  assert.deepEqual(ids, Array.from({ length: 10 }, (_, i) => `c${i}`));
+  assert.deepEqual(plain(await store.getAll()), []);
+});
