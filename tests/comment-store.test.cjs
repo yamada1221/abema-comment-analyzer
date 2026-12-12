@@ -233,3 +233,28 @@ test('a paged read is one snapshot: a clear started meanwhile does not mix in', 
   assert.deepEqual(ids, Array.from({ length: 10 }, (_, i) => `c${i}`));
   assert.deepEqual(plain(await store.getAll()), []);
 });
+
+test('paging reads each record once, even through a long run of equal times', async () => {
+  const { IDBIndex } = require('fake-indexeddb');
+  const now = Date.now();
+  const store = origin().context();
+  await store.ready();
+  await store.append([comment('before', 'u', now - 1), ...Array.from({ length: 2000 }, (_, i) => comment(`same${String(i).padStart(4, '0')}`, 'u', now)), comment('after', 'u', now + 1)]);
+  const getAll = IDBIndex.prototype.getAll;
+  let fetched = 0;
+  IDBIndex.prototype.getAll = function (...args) {
+    const request = getAll.apply(this, args);
+    request.addEventListener('success', () => { fetched += request.result.length; });
+    return request;
+  };
+  const pages = [];
+  try {
+    await store.forEachPage(page => { pages.push(plain(page).map(c => c.id)); }, { pageSize: 100 });
+  } finally { IDBIndex.prototype.getAll = getAll; }
+  const ids = pages.flat();
+  assert.equal(ids.length, 2002);
+  assert.equal(new Set(ids).size, 2002);
+  assert.deepEqual(ids, plain(await store.getAll()).map(c => c.id));
+  assert.ok(pages.every(page => page.length <= 100));
+  assert.ok(fetched <= 2002, `getAll fetched ${fetched} records for 2002`);
+});

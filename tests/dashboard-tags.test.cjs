@@ -48,7 +48,7 @@ function storage(initial = {}) {
   };
 }
 
-async function dashboard(store) {
+async function dashboard(store, options = {}) {
   const dom = new JSDOM(fs.readFileSync(path.join(root, 'dashboard.html'), 'utf8'), {
     url: 'https://extension.test/dashboard.html', runScripts: 'outside-only'
   });
@@ -61,6 +61,7 @@ async function dashboard(store) {
   w.HTMLCanvasElement.prototype.getContext = () => ({ clearRect() {}, fillRect() {}, fillText() {} });
   w.HTMLElement.prototype.scrollIntoView = () => {};
   w.confirm = () => true;
+  if (options.boundsRefreshMs) w.ABEMA_STORE_BOUNDS_REFRESH_MS = options.boundsRefreshMs;
   store.env.install(w);
   for (const file of ['user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'comment-tools.js', 'auto-user-tags.js', 'tag-merge.js', 'dashboard-explorer.js', 'csv-export.js', 'dashboard.js']) w.eval(fs.readFileSync(path.join(root, file), 'utf8'));
   await w.ABEMADashboardReady;
@@ -1054,5 +1055,38 @@ test('the dashboard loads only the shown 30-day windows and reloads when the anc
     await w.exportTransfer();
     assert.deepEqual(exported.data.comments.map(c => c.id), ['ancient', 'recent']);
     assert.match(el('transferStatus').textContent, /コメント 2件/);
+  } finally { page.close(); }
+});
+
+test('the stored-count summary settles after the last save, without another save', async () => {
+  const store = fixture(data => ({ ...data, comments: [] }));
+  const page = await dashboard(store, { boundsRefreshMs: 300 });
+  try {
+    const { w, el } = page;
+    assert.equal(el('availableSpan').textContent, '保存データなし');
+    await new Promise(resolve => setTimeout(resolve, 350));
+    // One save just after the summary was counted, then nothing else.
+    await w.ABEMACommentStore.append([{ id: 'only', userId: 'user-a', message: '1件', createdAtMs: Date.now() }]);
+    await new Promise(resolve => setTimeout(resolve, 2500)); await settle();
+    assert.match(el('availableSpan').textContent, /\/ 1件 \//);
+    assert.equal(el('total').textContent, '1');
+  } finally { page.close(); }
+});
+
+test('re-saving the newest comment with an earlier time reloads the window it moved to', async () => {
+  const day = 86400000, now = Date.now(), earlier = now - 120 * day;
+  const store = fixture(data => ({ ...data, comments: [
+    { id: 'earlier', userId: 'user-a', message: '120日前', createdAtMs: earlier },
+    { id: 'new', userId: 'user-b', message: '最新', createdAtMs: now }
+  ] }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    assert.equal(el('total').textContent, '1');
+    await w.ABEMACommentStore.append([{ id: 'new', userId: 'user-b', message: '修正', createdAtMs: earlier + 1000 }]);
+    await new Promise(resolve => setTimeout(resolve, 2500)); await settle();
+    // The newest comment is now 120 days ago; the latest 60 minutes before it hold both.
+    assert.equal(el('total').textContent, '2');
+    assert.match(el('availableSpan').textContent, /\/ 2件 \//);
   } finally { page.close(); }
 });

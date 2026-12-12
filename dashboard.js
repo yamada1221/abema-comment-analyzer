@@ -341,8 +341,9 @@ async function importTransferFile(file) {
 // since its last read; restore/clear/migration ("reset") and anchor changes reload.
 let storedCommentIndex=new Map(),storedCommentsSeq=0,commentsResetVersion=0,loadedCommentsVersion=-1;
 let storedCommentsQueue=Promise.resolve();
-let storeBounds={count:0,oldest:0,newest:0},storeBoundsAt=0,loadedRanges=[];
-const STORE_BOUNDS_REFRESH_MS=15000;
+let storeBounds={count:0,oldest:0,newest:0},storeBoundsAt=0,storeBoundsStale=false,storeBoundsTimer=null,loadedRanges=[];
+// Tests may shorten the 15 s summary refresh before the dashboard loads.
+const STORE_BOUNDS_REFRESH_MS=Number(globalThis.ABEMA_STORE_BOUNDS_REFRESH_MS)||15000;
 function desiredCommentRanges(){
   const now=Date.now(),span=MAX_WINDOW_MINUTES*60000;
   const base=fixedHistoryAnchor ?? (storeBounds.newest||now);
@@ -352,6 +353,14 @@ function desiredCommentRanges(){
   return ranges.reduce((out,r)=>{const last=out[out.length-1];if(last&&r.from<=last.to){last.to=Math.max(last.to,r.to);}else out.push({...r});return out;},[]);
 }
 function inCommentRanges(time,ranges){return ranges.some(r=>time>=r.from&&time<=r.to);}
+function rangesCover(outer,inner){return inner.every(r=>outer.some(l=>r.from>=l.from&&r.to<=l.to));}
+// Counting is a full index scan, so the total is refreshed at most every 15 s while
+// saves arrive. A pending refresh always runs once more after the last save, so the
+// summary settles on the final count even when no further save follows.
+function scheduleStoreBoundsRefresh(){
+  if(storeBoundsTimer!==null)return;
+  storeBoundsTimer=setTimeout(()=>{storeBoundsTimer=null;if(storeBoundsStale)scheduleCommentRefresh();},Math.max(0,STORE_BOUNDS_REFRESH_MS-(Date.now()-storeBoundsAt)));
+}
 function refreshStoredComments(){
   const next=storedCommentsQueue.catch(()=>{}).then(async()=>{
     for(;;){
@@ -361,7 +370,7 @@ function refreshStoredComments(){
         const found=await ABEMACommentStore.bounds();
         // A reset received during a read invalidates its result, even if it finishes last.
         if(version!==commentsResetVersion)continue;
-        storeBounds=found;storeBoundsAt=Date.now();
+        storeBounds=found;storeBoundsAt=Date.now();storeBoundsStale=false;
         const ranges=desiredCommentRanges();
         const parts=await Promise.all(ranges.map(r=>ABEMACommentStore.getRange(r)));
         if(version!==commentsResetVersion)continue;
@@ -371,27 +380,32 @@ function refreshStoredComments(){
       }else{
         const {comments:added,lastSeq}=await ABEMACommentStore.getSince(storedCommentsSeq);
         if(version!==commentsResetVersion)continue;
-        if(!added.length)return;
+        let newestMayHaveMoved=false;
         for(const c of added){
-          const t=ABEMACommentStore.timeOf(c);
+          const t=ABEMACommentStore.timeOf(c),key=ABEMACommentStore.keyOf(c);
+          const before=storedCommentIndex.get(key);
+          // A re-save with an earlier time can move the newest comment backwards.
+          if(before&&ABEMACommentStore.timeOf(before)>=storeBounds.newest&&t<ABEMACommentStore.timeOf(before))newestMayHaveMoved=true;
           if(t>storeBounds.newest)storeBounds.newest=t;
           if(t&&(!storeBounds.oldest||t<storeBounds.oldest))storeBounds.oldest=t;
-          const key=ABEMACommentStore.keyOf(c);storedCommentIndex.delete(key);
+          storedCommentIndex.delete(key);
           if(inCommentRanges(t,loadedRanges))storedCommentIndex.set(key,c);
         }
         storedCommentsSeq=lastSeq;
-        // The latest-anchored window moves forward with new comments; drop what left it.
-        const ranges=desiredCommentRanges();
-        if(ranges.every(r=>loadedRanges.some(l=>r.from>=l.from&&r.to<=l.to))){
-          for(const [key,c] of storedCommentIndex)if(!inCommentRanges(ABEMACommentStore.timeOf(c),ranges))storedCommentIndex.delete(key);
-          loadedRanges=ranges;
-        }
-        // Counting is a full index scan; refresh the total at most every 15 s.
-        if(Date.now()-storeBoundsAt>=STORE_BOUNDS_REFRESH_MS){
+        if(added.length)storeBoundsStale=true;
+        if(!storeBoundsStale)return;
+        if(newestMayHaveMoved||Date.now()-storeBoundsAt>=STORE_BOUNDS_REFRESH_MS){
           const found=await ABEMACommentStore.bounds();
           if(version!==commentsResetVersion)continue;
-          storeBounds=found;storeBoundsAt=Date.now();
-        }
+          storeBounds=found;storeBoundsAt=Date.now();storeBoundsStale=false;
+        }else scheduleStoreBoundsRefresh();
+        const ranges=desiredCommentRanges();
+        // The windows now needed reach outside what was read (e.g. the newest comment
+        // moved back): read them again.
+        if(!rangesCover(loadedRanges,ranges)){commentsResetVersion++;continue;}
+        // The latest-anchored window moves forward with new comments; drop what left it.
+        for(const [key,c] of storedCommentIndex)if(!inCommentRanges(ABEMACommentStore.timeOf(c),ranges))storedCommentIndex.delete(key);
+        loadedRanges=ranges;
       }
       storedComments=[...storedCommentIndex.values()].sort((a,b)=>(commentTime(a)||0)-(commentTime(b)||0));
       return;

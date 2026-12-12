@@ -297,30 +297,38 @@
   // Reads the whole history in time order, page by page, inside one readonly
   // transaction: a restore or clear cannot mix into the result, and a caller such as
   // the transfer export never holds every record object at once. The callback must be
-  // synchronous (the transaction closes at the first await). Pages continue from the
-  // last time read; records already seen at that exact time are skipped, and the page
-  // grows with them so many equal times still make progress.
+  // synchronous (the transaction closes at the first await). Each record is read once:
+  // pages continue after the last time read, and when a page ends inside a run of equal
+  // times, the rest of that run is walked with a cursor from the last primary key.
   async function forEachPage(callback, { pageSize = 5000 } = {}) {
     await ready();
     return transaction('readonly', (store, done, fail) => {
       const index = store.index('time');
-      const read = (afterTime, seenAtTime) => {
-        const limit = pageSize + seenAtTime.size;
-        const range = afterTime === null ? undefined : IDBKeyRange.lowerBound(afterTime);
-        index.getAll(range, limit).onsuccess = event => {
-          try {
-            const records = event.target.result;
-            const fresh = records.filter(r => !(r._t === afterTime && seenAtTime.has(r._k)));
-            if (!fresh.length) { done(); return; }
-            const lastTime = fresh[fresh.length - 1]._t;
-            const seen = lastTime === afterTime ? seenAtTime : new Set();
-            for (const r of fresh) if (r._t === lastTime) seen.add(r._k);
-            callback(fresh.map(fromRecord));
-            if (records.length < limit) done(); else read(lastTime, seen);
-          } catch (error) { fail(error); }
-        };
+      const guard = fn => (...args) => { try { fn(...args); } catch (error) { fail(error); } };
+      const emit = records => { if (records.length) callback(records.map(fromRecord)); };
+      const readPage = afterTime => {
+        const range = afterTime === null ? undefined : IDBKeyRange.lowerBound(afterTime, true);
+        index.getAll(range, pageSize).onsuccess = guard(event => {
+          const records = event.target.result;
+          emit(records);
+          if (records.length < pageSize) { done(); return; }
+          const last = records[records.length - 1];
+          drainEqualTime(last._t, last._k);
+        });
       };
-      read(null, new Set());
+      const drainEqualTime = (time, afterKey) => {
+        let batch = [];
+        index.openCursor(IDBKeyRange.only(time)).onsuccess = guard(event => {
+          const cursor = event.target.result;
+          if (!cursor) { emit(batch); readPage(time); return; }
+          if (cursor.primaryKey < afterKey) { cursor.continuePrimaryKey(time, afterKey); return; }
+          if (cursor.primaryKey === afterKey) { cursor.continue(); return; }
+          batch.push(cursor.value);
+          if (batch.length >= pageSize) { emit(batch); batch = []; }
+          cursor.continue();
+        });
+      };
+      readPage(null);
     });
   }
 
