@@ -39,6 +39,20 @@ test('global and per-user bounds hold even for imported archives', () => {
   assert.equal(new Set(m.samples.map(c=>c.userId)).size,200);
   assert.ok(m.samples.every(c=>c.message.length<=160));
 });
+test('a downgrade freezes surplus training users and restores their eligibility on upgrade', () => {
+  const ids = Array.from({length:1002}, (_, i) => 'm' + i);
+  const input = ids.flatMap((userId, i) => comments(userId, now - i*1000));
+  const paid = updateMemory(null, input, ids, [], now, {entitlement:'paid'});
+  assert.equal(paid.samples.length, 5000);
+  const inactive = paid.samples.filter(c => c.userId === 'm999');
+  const free = updateMemory(paid, [...comments('m999', now), ...comments('m1001', now)], ids, [], now);
+  assert.deepEqual(free.samples.filter(c => c.userId === 'm999'), inactive);
+  assert.equal(free.samples.length, paid.samples.length);
+  assert.equal(free.samples.some(c => c.userId === 'm1001'), false);
+  assert.equal(analyze([], ids, [], {learningMemory:free, now}).trainingUsers, 200);
+  assert.equal(analyze([], ids, [], {learningMemory:free, now, entitlement:'paid'}).trainingUsers, 1000);
+  assert.equal(updateMemory(free, [], ids, ['m999'], now).samples.some(c => c.userId === 'm999'), false);
+});
 test('background persists memory across history removal and prunes after unmute', async () => {
   const {commentStoreEnv}=require('./helpers/comment-store-env.cjs');
   const state={comments:comments('m',now),mutedUsers:['m'],moderationSettings:{learningEnabled:true}};
