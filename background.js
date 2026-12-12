@@ -1,4 +1,4 @@
-importScripts('comment-store.js', 'user-tags.js', 'comment-tools.js', 'auto-user-tags.js', 'learning-model.js', 'learning-preview.js', 'moderation-store.js', 'auto-program-schedules.js', 'background-capture.js');
+importScripts('comment-store.js', 'learning-memory-store.js', 'user-tags.js', 'comment-tools.js', 'auto-user-tags.js', 'learning-model.js', 'learning-preview.js', 'moderation-store.js', 'auto-program-schedules.js', 'background-capture.js');
 ABEMACommentStore.ready().catch(error => console.warn('[ABEMA] Comment store migration failed:', error));
 ABEMAAutoUserTags.start().catch(error => console.warn('[ABEMA] Auto tags startup failed:', error));
 const SOURCE = 'abema-comment-analyzer';
@@ -579,14 +579,15 @@ setupAlarm();
 // The memory keeps comments of muted users only, so only those are read (user index).
 let learningMemoryQueue = Promise.resolve();
 function refreshLearningMemory() {
-  learningMemoryQueue = learningMemoryQueue.catch(() => {}).then(() => navigator.locks.request('abema-learning-memory', async () => {
-    const d = await chrome.storage.local.get(['learningMemory', 'mutedUsers', 'learningAutoMutedUsers', 'moderationSettings', 'entitlement']);
+  learningMemoryQueue = learningMemoryQueue.catch(() => {}).then(() => ABEMALearningMemoryStore.withLock(async store => {
+    const d = await chrome.storage.local.get(['mutedUsers', 'learningAutoMutedUsers', 'moderationSettings', 'entitlement']);
     const cfg = d.moderationSettings || {};
     const excluded = [...(d.learningAutoMutedUsers || []), ...(cfg.whitelistUsers || [])].map(String);
     const sources = (d.mutedUsers || []).map(String).filter(id => !excluded.includes(id));
     const comments = cfg.learningEnabled ? await ABEMACommentStore.getByUsers(sources) : [];
-    const memory = ABEMACommentLearning.updateMemory(d.learningMemory, comments, d.mutedUsers, excluded, Date.now(), {entitlement:d.entitlement});
-    if (JSON.stringify(memory) !== JSON.stringify(d.learningMemory)) await chrome.storage.local.set({ learningMemory: memory });
+    const previous = await store.read();
+    const memory = ABEMACommentLearning.updateMemory(previous, comments, d.mutedUsers, excluded, Date.now(), {entitlement:d.entitlement});
+    if (JSON.stringify(memory) !== JSON.stringify(previous)) await store.write(memory);
   }));
   learningMemoryQueue.catch(error => console.warn('[ABEMA] Learning memory save failed:', error));
   return learningMemoryQueue;
@@ -609,11 +610,11 @@ refreshLearningMemory();
 let learningAnalysisRun = null, learningAnalysisAt = 0, learningAnalysisLast = null;
 let limitVersion = 0, runningLimitVersion = 0;
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes.entitlement) { limitVersion++; learningAnalysisLast = null; }
+  if (area === 'local' && (changes.entitlement || changes.learningMemoryRevision)) { limitVersion++; learningAnalysisLast = null; }
 });
 // Candidates shown on the dashboard must follow mutes, exclusions, examples and limits.
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && ['mutedUsers', 'learningAutoMutedUsers', 'learningMemory', 'learningSelectedSamples',
+  if (area === 'local' && ['mutedUsers', 'learningAutoMutedUsers', 'learningMemoryRevision', 'learningSelectedSamples',
     'entitlement', 'moderationSettings', 'lastTransferImportAt'].some(key => changes[key])) globalThis.ABEMALearningPreview?.invalidate();
 });
 const LEARNING_ANALYSIS_MIN_INTERVAL_MS = 10000;
@@ -630,7 +631,10 @@ function runLearningAnalysis(moderation, pageTitle) {
     if (!settings.learningEnabled) return { ok: true, skipped: true };
     const [comments, data] = await Promise.all([
       ABEMACommentStore.getRecent(),
-      chrome.storage.local.get(['mutedUsers', 'learningAutoMutedUsers', 'learningMemory', 'learningSelectedSamples', 'entitlement'])
+      ABEMALearningMemoryStore.withLock(async store => ({
+        ...await chrome.storage.local.get(['mutedUsers', 'learningAutoMutedUsers', 'learningSelectedSamples', 'entitlement']),
+        learningMemory: await store.read()
+      }))
     ]);
     const learnedAuto = (data.learningAutoMutedUsers || []).map(String);
     const result = ABEMACommentLearning.analyze(comments, (data.mutedUsers || []).map(String), settings.whitelistUsers || [],

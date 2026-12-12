@@ -20,9 +20,14 @@
   async function compute(settings) {
     const cfg = settings && typeof settings === 'object' ? settings : {};
     if (!cfg.learningEnabled) return { ok: true, ready: false, disabled: true, candidates: [], candidateCount: 0 };
+    // Settings and the learning memory snapshot are read at one point under the
+    // learning lock (#37), like the service worker's own analysis.
     const [comments, data] = await Promise.all([
       root.ABEMACommentStore.getRecent(),
-      chrome.storage.local.get(['mutedUsers', 'learningAutoMutedUsers', 'learningMemory', 'learningSelectedSamples', 'entitlement'])
+      root.ABEMALearningMemoryStore.withLock(async store => ({
+        ...await chrome.storage.local.get(['mutedUsers', 'learningAutoMutedUsers', 'learningSelectedSamples', 'entitlement']),
+        learningMemory: await store.read()
+      }))
     ]);
     const result = root.ABEMACommentLearning.analyze(comments, (data.mutedUsers || []).map(String), cfg.whitelistUsers || [],
       { ...cfg, entitlement: data.entitlement, learningMemory: data.learningMemory,

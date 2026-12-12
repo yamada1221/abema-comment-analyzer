@@ -460,7 +460,7 @@ test('transfer preserves inactive selections and memory while the destination co
     assert.equal(store.state.entitlement, undefined);
     assert.equal(page.el('learningUserLimit').textContent, '200');
     assert.match(page.el('learningSelectedCount').textContent, /200 \/ 200件（保存 201件）/);
-    assert.equal(store.state.learningMemory.samples.length, 201);
+    assert.equal((await page.w.ABEMALearningMemoryStore.read()).samples.length, 201);
     assert.equal(page.el('learningSelectedList').querySelectorAll('[data-selected-remove]').length, 201);
     page.w.selectUser('user-a');
     assert.ok(page.el('detailComments').querySelector('[data-learncomment]').disabled);
@@ -622,12 +622,12 @@ test('learning memory survives transfer and old backups; imports remove ineligib
     assert.equal(payload.data.learningMemory.samples.length,1);
     await store.local.set({learningMemory:{version:1,samples:[]}});
     await page.w.importTransferFile({text:async()=>JSON.stringify(payload)});
-    assert.equal(store.state.learningMemory.samples.length,1);
+    assert.equal((await page.w.ABEMALearningMemoryStore.read()).samples.length,1);
     await page.w.importTransferFile({text:async()=>JSON.stringify({format:'abema-comment-analyzer-transfer',schemaVersion:2,data:{userTags:{}}})});
-    assert.equal(store.state.learningMemory.samples.length,1);
+    assert.equal((await page.w.ABEMALearningMemoryStore.read()).samples.length,1);
     payload.data.mutedUsers=[];
     await page.w.importTransferFile({text:async()=>JSON.stringify(payload)});
-    assert.equal(store.state.learningMemory.samples.length,0);
+    assert.equal((await page.w.ABEMALearningMemoryStore.read()).samples.length,0);
   } finally {page.close();}
 });
 
@@ -654,7 +654,7 @@ test('cancel filtered automatic mutes, preserve unrelated users, reject stale re
     assert.deepEqual(store.state.mutedUsers,['other']);
     assert.deepEqual(store.state.learningAutoMutedUsers,[]);
     assert.deepEqual(store.state.moderationSettings.whitelistUsers,['target']);
-    assert.equal(store.state.learningMemory.samples.length,0);
+    assert.equal((await page.w.ABEMALearningMemoryStore.read()).samples.length,0);
     assert.equal(store.state.autoMuteLog.filter(x=>x.revokedAt).length,2);
     assert.match(page.el('revokeMuteStatus').textContent,/1人/);
     const stale=await page.w.ABEMAModerationStore.apply({type:'APPLY_AUTO_MUTE',entries:[{userId:'target',reason:'高頻度投稿'}, {userId:'target',learned:true,reason:'学習型ミュート'}]});
@@ -1184,5 +1184,30 @@ test('period exports are built from parts: one JSON object or CSV row per part',
     const backup = JSON.parse(transfer.content.join(''));
     assert.deepEqual(backup.data.comments.map(c => c.message), [rows[0].message, '=SUM(1)']);
     assert.equal(backup.schemaVersion, 6);
+  } finally { page.close(); }
+});
+
+test('the dashboard never reads the learning memory snapshot itself; candidates come from the worker', async () => {
+  const store = fixture(data => ({ ...data, moderationSettings: { learningEnabled: true } }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    let snapshotReads = 0, previews = 0;
+    const withLock = w.ABEMALearningMemoryStore.withLock;
+    w.ABEMALearningMemoryStore.withLock = (...args) => { snapshotReads++; return withLock(...args); };
+    w.chrome.runtime.sendMessage = async message => {
+      if (message.type === 'PREVIEW_LEARNING_CANDIDATES') {
+        previews++;
+        return { ok: true, ready: true, mode: 'muted-users', trainingUsers: 3, normalUsers: 5, candidateCount: 1,
+          candidates: [{ userId: 'user-b', score: 0.5, commentCount: 2, patterns: [] }] };
+      }
+      return { ok: true };
+    };
+    // A change to the examples asks for fresh candidates (and reloads the page data).
+    await store.local.set({ learningSelectedSamples: { version: 1, samples: [] } }); await settle(); await settle();
+    await w.load(false); await settle();
+    assert.equal(snapshotReads, 0);
+    assert.ok(previews >= 1);
+    assert.match(el('learningStatus').textContent, /候補 1人/);
   } finally { page.close(); }
 });

@@ -70,6 +70,7 @@ for (const preference of [false, true, undefined]) {
           comments: [{ id: 'kept-comment', userId: 'sample', message: '更新前の保存コメント',
             createdAtMs: Date.now(), pageTitle: '更新確認用番組' }],
           userTags: { sample: ['引継ぎタグ'] }, mutedUsers: ['muted-account'],
+          learningMemory: { version:1, samples:[{userId:'muted-account', message:'学習サンプル', createdAtMs:Date.now()-1000}] },
           autoProgramSettings: { enabled: false, primaryEnabled: false,
             newsEnabled: false, cnnEnabled: false, startTime: '22:17', endTime: '23:12' },
           moderationSettings: { enabled: false, learningEnabled: false,
@@ -104,6 +105,7 @@ for (const preference of [false, true, undefined]) {
           s.captureEnabled === expected.captureEnabled && s.storageSchemaVersion === 7);
         assert.deepEqual(await readStorage(after, Object.keys(expected)), expected);
         assert.equal((await after.evaluate(() => chrome.storage.local.get('comments'))).comments, undefined);
+        assert.equal((await after.evaluate(() => chrome.storage.local.get('learningMemory'))).learningMemory, undefined);
 
         const errors = [];
         const popup = await context.newPage();

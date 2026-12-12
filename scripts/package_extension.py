@@ -25,6 +25,7 @@ PACKAGE_FILES = frozenset({
     "auto-program-schedules.js",
     "auto-user-tags.js",
     "comment-store.js",
+    "learning-memory-store.js",
     "comment-tools.js",
     "csv-export.js",
     "content.js",
