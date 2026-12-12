@@ -4,16 +4,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { JSDOM } = require('jsdom');
+const { commentStoreEnv, idleAll } = require('./helpers/comment-store-env.cjs');
 const root = path.join(__dirname, '..');
 const clone = value => JSON.parse(JSON.stringify(value));
-const settle = () => new Promise(resolve => setTimeout(resolve, 15));
+const settle = () => new Promise(resolve => setTimeout(resolve, 15)).then(idleAll);
 
 function storage(initial = {}) {
   const state = clone(initial), listeners = [], locks = new Map();
-  return {
-    state,
-    listeners,
-    local: {
+  const raw = {
       async get(keys) {
         const list = typeof keys === 'string' ? [keys] : keys || Object.keys(state);
         return clone(Object.fromEntries(list.filter(key => Object.hasOwn(state, key)).map(key => [key, state[key]])));
@@ -27,8 +25,21 @@ function storage(initial = {}) {
           }
         }
         for (const listener of listeners) listener(changes, 'local');
+      },
+      async remove(keys) {
+        const changes = {};
+        for (const key of typeof keys === 'string' ? [keys] : keys) {
+          if (Object.hasOwn(state, key)) { changes[key] = { oldValue: state[key] }; delete state[key]; }
+        }
+        if (Object.keys(changes).length) for (const listener of listeners) listener(changes, 'local');
       }
-    },
+  };
+  const env = commentStoreEnv({ state, local: raw });
+  return {
+    state,
+    listeners,
+    env,
+    local: env.local,
     lock(name, callback) {
       const next = (locks.get(name) || Promise.resolve()).then(callback);
       locks.set(name, next.catch(() => {}));
@@ -50,18 +61,20 @@ async function dashboard(store) {
   w.HTMLCanvasElement.prototype.getContext = () => ({ clearRect() {}, fillRect() {}, fillText() {} });
   w.HTMLElement.prototype.scrollIntoView = () => {};
   w.confirm = () => true;
+  store.env.install(w);
   for (const file of ['user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'comment-tools.js', 'auto-user-tags.js', 'tag-merge.js', 'dashboard-explorer.js', 'csv-export.js', 'dashboard.js']) w.eval(fs.readFileSync(path.join(root, file), 'utf8'));
+  await w.ABEMADashboardReady;
   await settle();
-  assert.equal(w.document.getElementById('versionInfo').textContent, 'v0.11.0 / 保存形式 6');
+  assert.equal(w.document.getElementById('versionInfo').textContent, 'v0.11.0 / 保存形式 7');
   assert.doesNotMatch(w.document.getElementById('transferStatus').textContent, /失敗/);
   const el = id => w.document.getElementById(id);
   const input = value => { el('userTagsInput').value = value; el('userTagsInput').dispatchEvent(new w.Event('input')); };
   return { w, el, input, close: () => w.close() };
 }
 
-function fixture() {
+function fixture(adjust = data => data) {
   const now = Date.now();
-  return storage({
+  return storage(adjust({
     storageSchemaVersion: 1, installedExtensionVersion: '0.7.0',
     comments: [
       { id: 'a', userId: 'user-a', message: 'test A', createdAtMs: now - 2000 },
@@ -69,7 +82,7 @@ function fixture() {
     ],
     mutedUsers: ['muted-existing'], moderationSettings: { ngWords: ['existing'] },
     captureEnabled: true, autoProgramSettings: { enabled: false, keyword: '番組' }
-  });
+  }));
 }
 
 const tagMergeFile = tags => ({ text: async () => JSON.stringify({ format: 'abema-comment-analyzer-tag-merge', version: 1, tags }) });
@@ -257,7 +270,7 @@ test('selected-example recommendation displays source and matching posts without
 });
 
 test('HTML-looking selected comments are escaped in detail and saved-example list', async () => {
-  const store=fixture();store.state.comments[0].message='<img src=x onerror=alert(1)>';
+  const store=fixture(data=>{data.comments[0].message='<img src=x onerror=alert(1)>';return data;});
   const page=await dashboard(store);
   try {
     page.w.selectUser('user-a');await page.w.document.querySelector('[data-learncomment]').onclick();await settle();
@@ -270,7 +283,7 @@ test('upgrade, edit, filter, refresh, export and expiry preserve user data', asy
   const store = fixture(), page = await dashboard(store);
   const { w, el, input } = page;
   try {
-    assert.equal(store.state.storageSchemaVersion, 6);
+    assert.equal(store.state.storageSchemaVersion, 7);
     w.selectUser('user-a');
     input(' 要観察、定型文,要観察');
     await w.saveUserTags();
@@ -601,9 +614,8 @@ test('concurrent automatic mute and cancellation never undo the exclusion',async
 });
 
 test('browse earlier days and a fixed JST time without incoming comments moving the range', async()=>{
-  const store=fixture();
   const oldest=Date.parse('2026-09-20T15:30:00Z'), latest=Date.parse('2026-09-28T15:30:00Z');
-  store.state.comments=[{id:'old',userId:'user-a',message:'earlier day',createdAtMs:oldest},{id:'latest',userId:'user-a',message:'latest day',createdAtMs:latest}];
+  const store=fixture(data=>({...data,comments:[{id:'old',userId:'user-a',message:'earlier day',createdAtMs:oldest},{id:'latest',userId:'user-a',message:'latest day',createdAtMs:latest}]}));
   const page=await dashboard(store);
   try {
     assert.equal(page.el('total').textContent,'1');
@@ -694,8 +706,8 @@ test('legacy rules migrate and removing an automatic tag survives capture, reloa
 });
 
 test('tag filters combine with comment-level search and include tags in search export',async()=>{
-  const store=fixture();store.state.autoTagSettings={rules:[{tag:'指定語',keywords:['test A']}]};
-  store.state.comments.push({id:'other',userId:'user-a',message:'unrelated',createdAtMs:Date.now()});
+  const store=fixture(data=>({...data,autoTagSettings:{rules:[{tag:'指定語',keywords:['test A']}]},
+    comments:[...data.comments,{id:'other',userId:'user-a',message:'unrelated',createdAtMs:Date.now()}]}));
   const page=await dashboard(store);
   try {
     page.el('commentTagFilter').value='指定語';page.el('commentTagFilter').onchange();
@@ -803,20 +815,16 @@ test('oversized backup is rejected without even reading its contents', async () 
 });
 
 
-test('backup import rejects more than 100,000 comments before touching existing data', async () => {
+test('backup import keeps every comment: no 100,000 cap, but invalid comments are still rejected first', async () => {
   const store = fixture(), page = await dashboard(store);
   try {
-    const before = clone(store.state);
+    // History is no longer pruned (v0.13.4), so a backup may hold more than 100,000.
     const comment = { userId: 'sample', message: 'stored comment', createdAtMs: Date.now() };
+    assert.doesNotThrow(() => page.w.validateTransferData({ comments: Array(100001).fill(comment) }));
+    const before = clone(store.state);
     const payload = {
-      format: 'abema-comment-analyzer-transfer',
-      schemaVersion: 6,
-      extensionVersion: '0.13.1',
-      data: {
-        comments: Array(100001).fill(comment),
-        mutedUsers: ['should-not-import'],
-        captureEnabled: false
-      }
+      format: 'abema-comment-analyzer-transfer', schemaVersion: 6, extensionVersion: '0.13.1',
+      data: { comments: [...Array(100001).fill(comment), { userId: 'bad', message: 1 }], mutedUsers: ['should-not-import'] }
     };
     let prompted = false;
     page.w.confirm = () => { prompted = true; return true; };
@@ -824,10 +832,7 @@ test('backup import rejects more than 100,000 comments before touching existing 
     assert.equal(prompted, false, 'invalid backup must never request consent for a write');
     assert.match(page.el('transferStatus').textContent, /引継ぎに失敗/);
     assert.deepEqual(store.state, before);
-
-    // Exactly at the 100k item retention limit, the shape itself is valid.
-    payload.data.comments.length = 100000;
-    assert.doesNotThrow(() => page.w.validateTransferData(payload.data));
+    assert.equal((await store.env.comments()).length, 2);
   } finally { page.close(); }
 });
 
@@ -839,8 +844,7 @@ test('transfer rechecks destination schema after confirmation and preserves newe
   try {
     page.w.confirm = () => {
       // Simulate a newer extension page upgrading the destination during import.
-      store.state.storageSchemaVersion = 7;
-      store.state.comments = [{ userId: 'newer', message: 'keep me', createdAtMs: Date.now() }];
+      store.state.storageSchemaVersion = 8;
       before = clone(store.state);
       return true;
     };
@@ -850,6 +854,7 @@ test('transfer rechecks destination schema after confirmation and preserves newe
     }) });
     assert.match(page.el('transferStatus').textContent, /新しい保存形式.*上書きできません/);
     assert.deepEqual(store.state, before);
+    assert.deepEqual((await store.env.comments()).map(c => c.id), ['a', 'b']);
     assert.equal(page.el('transferFile').value, '');
   } finally { page.close(); }
 });
@@ -960,5 +965,31 @@ test('backup imports notify automatic sessions of explicit and absent recording 
       assert.equal(store.state.lastTransferCapturePreference.enabled, data.captureEnabled ?? null);
       assert.equal(store.state.lastTransferCapturePreference.importedAt, store.state.lastTransferImportAt);
     }
+  } finally { page.close(); }
+});
+
+test('after a save the dashboard reads only the new records; restore or clear reloads everything', async () => {
+  const store = fixture(), page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    let fullReads = 0, sinceReads = 0;
+    const getAll = w.ABEMACommentStore.getAll, getSince = w.ABEMACommentStore.getSince;
+    w.ABEMACommentStore.getAll = (...args) => { fullReads++; return getAll(...args); };
+    w.ABEMACommentStore.getSince = (...args) => { sinceReads++; return getSince(...args); };
+    // A capture in the service worker: append + an 'append' revision.
+    await w.ABEMACommentStore.append([{ id: 'c', userId: 'user-c', message: 'new arrival', createdAtMs: Date.now() }]);
+    await new Promise(resolve => setTimeout(resolve, 2100)); await settle();
+    assert.equal(el('total').textContent, '3');
+    assert.match(el('retentionStatus').textContent, /保存コメント 3件。古いコメントも自動では削除しません/);
+    assert.equal(fullReads, 0);
+    assert.ok(sinceReads >= 1);
+    // A same-key re-save replaces the dashboard's copy instead of duplicating it.
+    await w.ABEMACommentStore.append([{ id: 'c', userId: 'user-c', message: 'edited arrival', createdAtMs: Date.now() }]);
+    await new Promise(resolve => setTimeout(resolve, 2100)); await settle();
+    assert.equal(el('total').textContent, '3');
+    // Clearing the history is a reset: reloaded at once, without waiting for the timer.
+    await store.local.set({ comments: [] }); await settle();
+    assert.equal(el('total').textContent, '0');
+    assert.equal(fullReads, 1);
   } finally { page.close(); }
 });

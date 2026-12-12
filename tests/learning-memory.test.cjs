@@ -40,24 +40,29 @@ test('global and per-user bounds hold even for imported archives', () => {
   assert.ok(m.samples.every(c=>c.message.length<=160));
 });
 test('background persists memory across history removal and prunes after unmute', async () => {
+  const {commentStoreEnv}=require('./helpers/comment-store-env.cjs');
   const state={comments:comments('m',now),mutedUsers:['m'],moderationSettings:{learningEnabled:true}};
   const listeners=[];
-  const ctx=vm.createContext({console,setTimeout,clearTimeout,navigator:{locks:{request:async(_key,fn)=>fn()}},chrome:{storage:{local:{
-    get:async keys=>Object.fromEntries(keys.filter(k=>k in state).map(k=>[k,structuredClone(state[k])])),
-    set:async update=>{Object.assign(state,structuredClone(update));}
-  },onChanged:{addListener:fn=>listeners.push(fn)}}}});
+  const raw={
+    get:async keys=>Object.fromEntries([].concat(keys).filter(k=>k in state).map(k=>[k,structuredClone(state[k])])),
+    set:async update=>{const changes={};for(const [k,v] of Object.entries(update)){changes[k]={newValue:structuredClone(v)};state[k]=structuredClone(v);}listeners.forEach(fn=>fn(changes,'local'));},
+    remove:async keys=>{for(const k of [].concat(keys))delete state[k];}
+  };
+  const env=commentStoreEnv({state,local:raw});
+  const ctx=vm.createContext({console,setTimeout,clearTimeout,navigator:{locks:{request:async(_key,fn)=>fn()}},chrome:{storage:{local:env.local,onChanged:{addListener:fn=>listeners.push(fn)}}}});
+  env.install(ctx);
   vm.runInContext(fs.readFileSync(require('node:path').join(__dirname,'../comment-tools.js'),'utf8'),ctx);
   vm.runInContext(fs.readFileSync(require('node:path').join(__dirname,'../learning-model.js'),'utf8'),ctx);
   const source=fs.readFileSync(require('node:path').join(__dirname,'../background.js'),'utf8');
   vm.runInContext(source.slice(source.indexOf('// A single writer')),ctx);
   await vm.runInContext('learningMemoryQueue',ctx);
   assert.equal(state.learningMemory.samples.length,5);
-  state.comments=[];
-  listeners[0]({comments:{}},'local');
+  // Deleting the history ("reset") rebuilds at once, and the memory keeps its samples.
+  await env.local.set({comments:[]});
   await vm.runInContext('learningMemoryQueue',ctx);
   assert.equal(state.learningMemory.samples.length,5);
-  state.mutedUsers=[];
-  listeners[0]({mutedUsers:{}},'local');
+  await raw.set({mutedUsers:[]});
   await vm.runInContext('learningMemoryQueue',ctx);
   assert.equal(state.learningMemory.samples.length,0);
 });
+

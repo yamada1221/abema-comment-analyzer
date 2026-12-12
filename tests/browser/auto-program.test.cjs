@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { chromium } = require('playwright');
-const { waitForStorage } = require('./helpers.cjs');
+const { waitForStorage, readStorage, writeStorage } = require('./helpers.cjs');
 const { abemaFixture } = require('./abema-fixture.cjs');
 
 const TARGET = 'https://abema.tv/now-on-air/abema-news';
@@ -198,7 +198,7 @@ test('concurrent capture messages preserve every batch and popup deletion clears
     }, prefix);
     const replies = await Promise.all([sendBatches(app.dashboard, 'a'), sendBatches(second, 'b')]);
     assert.ok(replies.flat().every(reply => reply.ok));
-    const state = await app.dashboard.evaluate(() => chrome.storage.local.get('comments'));
+    const state = await readStorage(app.dashboard, 'comments');
     assert.deepEqual(state.comments.map(c => c.id).sort(),
       ['a', 'b'].flatMap(prefix => Array.from({ length: 20 }, (_, i) => `${prefix}-${i}`)).sort());
     const popup = await app.context.newPage();
@@ -206,7 +206,7 @@ test('concurrent capture messages preserve every batch and popup deletion clears
     await popup.locator('#clear').click();
     // The first click is informational and must not erase comment history.
     assert.equal(await popup.locator('#clearConfirm').isVisible(), true);
-    assert.equal((await app.dashboard.evaluate(() => chrome.storage.local.get('comments'))).comments.length, 40);
+    assert.equal((await readStorage(app.dashboard, 'comments')).comments.length, 40);
     await popup.locator('#confirmClear').click();
     await waitForStorage(app.dashboard, ['comments', 'lastCommentAt'],
       data => data.comments.length === 0 && data.lastCommentAt === null);

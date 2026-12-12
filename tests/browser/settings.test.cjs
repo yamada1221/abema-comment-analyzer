@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { chromium } = require('playwright');
-const { waitForStorage } = require('./helpers.cjs');
+const { waitForStorage, readStorage, writeStorage } = require('./helpers.cjs');
 
 test('Chrome extension settings persist and clamp without changing tags or exclusions', async () => {
   const root = path.resolve(__dirname, '../..');
@@ -58,7 +58,7 @@ test('Chrome extension settings persist and clamp without changing tags or exclu
     assert.match(restorePrompt, /上書きされます/);
     await page.reload();
     await page.waitForFunction(() => document.getElementById('total').textContent === '1');
-    const restored = await page.evaluate(() => chrome.storage.local.get(['comments', 'mutedUsers', 'userTags', 'moderationSettings']));
+    const restored = await readStorage(page, ['comments', 'mutedUsers', 'userTags', 'moderationSettings']);
     assert.deepEqual(restored.comments, valid.data.comments);
     assert.deepEqual(restored.mutedUsers, ['restored']);
     assert.deepEqual(restored.userTags, before.userTags);

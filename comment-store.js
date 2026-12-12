@@ -1,0 +1,287 @@
+// Comment history in IndexedDB (#27).
+//
+// Until v0.13.3 every save read the whole `comments` array from chrome.storage.local,
+// de-duplicated, sorted, pruned to 30 days / 100,000 records and wrote it back. Every
+// write also broadcast the full old and new arrays to every extension page and content
+// script through storage.onChanged. Under busy programs the service worker was
+// restarted mid-save ("Receiving end does not exist" / "message channel closed").
+//
+// Here each save only puts the new records. Records are keyed like the old
+// de-duplication, so a repeated comment replaces its earlier copy. Nothing is pruned
+// automatically. Readers are told about changes through a tiny `commentStoreRevision`
+// key in chrome.storage.local instead of the comments themselves.
+//
+// Pages and the service worker share this database (same extension origin). Content
+// scripts run in the page's origin and must not use it; they go through messages.
+(function (root) {
+  'use strict';
+
+  const DB_NAME = 'abema-comment-analyzer';
+  const DB_VERSION = 1;
+  const STORE = 'comments';
+  const REVISION_KEY = 'commentStoreRevision';
+  const HISTORY_LOCK = 'abema-comment-history';
+  // v7: comments moved from chrome.storage.local to IndexedDB.
+  const STORAGE_SCHEMA_VERSION = 7;
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  // Automatic analysis (auto tags, learned mutes) keeps the working set it had while
+  // history was pruned, so its cost does not grow with the stored history.
+  const ANALYSIS_DAYS = 30;
+  const ANALYSIS_LIMIT = 100000;
+
+  function keyOf(comment) {
+    return String(comment.id || `${comment.userId}:${comment.createdAtMs || comment.observedAt}:${comment.message}`);
+  }
+
+  function timeOf(comment) {
+    const time = Number(comment.createdAtMs || comment.observedAt || 0);
+    return Number.isFinite(time) ? time : 0;
+  }
+
+  // Monotonic within a context; the service worker is the only regular writer.
+  let lastIssuedSeq = 0;
+  function nextSeq() {
+    lastIssuedSeq = Math.max(lastIssuedSeq + 1, Date.now() * 1000);
+    return lastIssuedSeq;
+  }
+
+  function toRecord(comment) {
+    return { ...comment, _k: keyOf(comment), _t: timeOf(comment), _s: nextSeq() };
+  }
+
+  function fromRecord(record) {
+    const { _k, _t, _s, ...comment } = record;
+    return comment;
+  }
+
+  let dbPromise = null;
+  function open() {
+    if (!dbPromise) {
+      dbPromise = new Promise((resolve, reject) => {
+        const request = indexedDB.open(DB_NAME, DB_VERSION);
+        request.onupgradeneeded = () => {
+          const db = request.result;
+          if (!db.objectStoreNames.contains(STORE)) {
+            const store = db.createObjectStore(STORE, { keyPath: '_k' });
+            store.createIndex('time', '_t');
+            store.createIndex('seq', '_s');
+            store.createIndex('user', 'userId');
+          }
+        };
+        request.onsuccess = () => {
+          const db = request.result;
+          db.onversionchange = () => { db.close(); dbPromise = null; };
+          db.onclose = () => { dbPromise = null; };
+          resolve(db);
+        };
+        request.onerror = () => reject(request.error);
+      });
+      dbPromise.catch(() => { dbPromise = null; });
+    }
+    return dbPromise;
+  }
+
+  // run(store, done) issues requests synchronously from IndexedDB callbacks and calls
+  // done(value) with the result; the promise settles when the transaction completes.
+  async function transaction(mode, run) {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, mode);
+      let result;
+      tx.oncomplete = () => resolve(result);
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction was aborted'));
+      tx.onerror = event => { event.preventDefault?.(); };
+      try {
+        run(tx.objectStore(STORE), value => { result = value; });
+      } catch (error) {
+        try { tx.abort(); } catch (_) {}
+        reject(error);
+      }
+    });
+  }
+
+  function hasChromeStorage() {
+    return Boolean(root.chrome?.storage?.local);
+  }
+
+  async function notify(kind, seq, extra) {
+    if (!hasChromeStorage()) return;
+    await chrome.storage.local.set({ ...(extra || {}), [REVISION_KEY]: { kind, seq: seq || 0, at: Date.now() } });
+  }
+
+  function putAll(store, comments) {
+    let seq = 0;
+    for (const comment of comments) {
+      const record = toRecord(comment);
+      seq = record._s;
+      store.put(record);
+    }
+    return seq;
+  }
+
+  // Writers. Callers that need ordering with restore/clear hold HISTORY_LOCK and must
+  // have awaited ready() before taking it (ready() takes the same lock).
+  async function append(comments, { extra } = {}) {
+    const list = Array.isArray(comments) ? comments : [];
+    let seq = 0;
+    await transaction('readwrite', (store, done) => { seq = putAll(store, list); done(seq); });
+    await notify('append', seq, extra);
+    return { count: list.length, lastSeq: seq };
+  }
+
+  async function replaceAll(comments, { extra } = {}) {
+    const list = Array.isArray(comments) ? comments : [];
+    let seq = 0;
+    await transaction('readwrite', (store, done) => {
+      store.clear();
+      seq = putAll(store, list);
+      done(seq);
+    });
+    await notify('reset', seq, extra);
+    return { count: list.length, lastSeq: seq };
+  }
+
+  async function clear({ extra } = {}) {
+    await transaction('readwrite', store => { store.clear(); });
+    await notify('reset', 0, extra);
+  }
+
+  // One-time, re-runnable move of the old chrome.storage.local array. Records are put
+  // before the old key is removed, so an interrupted run is simply repeated. A rollback
+  // to an older version writes to the old key again; the next start moves that too.
+  async function migrateFromStorageLocal() {
+    if (!hasChromeStorage()) return { migrated: 0 };
+    const run = async () => {
+      const data = await chrome.storage.local.get(['comments', 'storageSchemaVersion']);
+      const legacy = Array.isArray(data.comments) ? data.comments.filter(c => c && typeof c === 'object') : null;
+      const update = {};
+      if (!(Number(data.storageSchemaVersion) >= STORAGE_SCHEMA_VERSION)) {
+        update.storageSchemaVersion = STORAGE_SCHEMA_VERSION;
+        update.lastSchemaMigrationAt = Date.now();
+        update.lastSchemaMigrationFrom = Number(data.storageSchemaVersion) || 0;
+      }
+      let seq = 0;
+      if (legacy && legacy.length) {
+        await transaction('readwrite', (store, done) => { seq = putAll(store, legacy); done(seq); });
+      }
+      if (data.comments !== undefined) await chrome.storage.local.remove('comments');
+      if (data.comments !== undefined || Object.keys(update).length) {
+        await notify('reset', seq, update);
+      }
+      return { migrated: legacy ? legacy.length : 0 };
+    };
+    return root.navigator?.locks ? navigator.locks.request(HISTORY_LOCK, run) : run();
+  }
+
+  let readyPromise = null;
+  function ready() {
+    if (!readyPromise) {
+      readyPromise = migrateFromStorageLocal();
+      readyPromise.catch(() => { readyPromise = null; });
+    }
+    return readyPromise;
+  }
+
+  // Readers.
+  async function getAll() {
+    await ready();
+    return transaction('readonly', (store, done) => {
+      store.index('time').getAll().onsuccess = event => done(event.target.result.map(fromRecord));
+    });
+  }
+
+  // Newest `limit` comments of the last `days` days, oldest first.
+  async function getRecent({ days = ANALYSIS_DAYS, limit = ANALYSIS_LIMIT, now = Date.now() } = {}) {
+    await ready();
+    const range = IDBKeyRange.lowerBound(now - days * DAY_MS);
+    return transaction('readonly', (store, done) => {
+      const index = store.index('time');
+      index.count(range).onsuccess = countEvent => {
+        const total = countEvent.target.result;
+        const finish = records => done(records.slice(-limit).map(fromRecord));
+        if (total <= limit) { index.getAll(range).onsuccess = event => finish(event.target.result); return; }
+        let skipped = false;
+        index.openCursor(range).onsuccess = event => {
+          const cursor = event.target.result;
+          if (!cursor) { finish([]); return; }
+          if (!skipped) { skipped = true; cursor.advance(total - limit); return; }
+          index.getAll(IDBKeyRange.lowerBound(cursor.key)).onsuccess = e => finish(e.target.result);
+        };
+      };
+    });
+  }
+
+  // Records saved after `seq`, for pages that keep their own copy up to date.
+  async function getSince(seq = 0) {
+    await ready();
+    return transaction('readonly', (store, done) => {
+      store.index('seq').getAll(IDBKeyRange.lowerBound(Number(seq) || 0, true)).onsuccess = event => {
+        const records = event.target.result;
+        done({ comments: records.map(fromRecord), lastSeq: records.length ? records[records.length - 1]._s : Number(seq) || 0 });
+      };
+    });
+  }
+
+  async function lastSeq() {
+    await ready();
+    return transaction('readonly', (store, done) => {
+      store.index('seq').openCursor(null, 'prev').onsuccess = event => done(event.target.result?.value._s || 0);
+    });
+  }
+
+  async function getByUsers(userIds) {
+    await ready();
+    const keys = new Set();
+    for (const id of userIds || []) {
+      const text = String(id);
+      keys.add(text);
+      if (/^\d+$/.test(text) && Number.isSafeInteger(Number(text))) keys.add(Number(text));
+    }
+    return transaction('readonly', (store, done) => {
+      const index = store.index('user'), out = [];
+      let pending = keys.size;
+      if (!pending) { done([]); return; }
+      for (const key of keys) {
+        index.getAll(IDBKeyRange.only(key)).onsuccess = event => {
+          out.push(...event.target.result);
+          if (--pending === 0) done(out.sort((a, b) => a._t - b._t).map(fromRecord));
+        };
+      }
+    });
+  }
+
+  async function find(predicate) {
+    await ready();
+    return transaction('readonly', (store, done) => {
+      store.openCursor().onsuccess = event => {
+        const cursor = event.target.result;
+        if (!cursor) { done(null); return; }
+        const comment = fromRecord(cursor.value);
+        if (predicate(comment)) { done(comment); return; }
+        cursor.continue();
+      };
+    });
+  }
+
+  async function stats() {
+    await ready();
+    return transaction('readonly', (store, done) => {
+      store.count().onsuccess = countEvent => {
+        let users = 0;
+        store.index('user').openKeyCursor(null, 'nextunique').onsuccess = event => {
+          const cursor = event.target.result;
+          if (!cursor) { done({ count: countEvent.target.result, users }); return; }
+          users++;
+          cursor.continue();
+        };
+      };
+    });
+  }
+
+  root.ABEMACommentStore = {
+    DB_NAME, REVISION_KEY, HISTORY_LOCK, STORAGE_SCHEMA_VERSION, ANALYSIS_DAYS, ANALYSIS_LIMIT,
+    keyOf, timeOf, ready, migrateFromStorageLocal,
+    append, replaceAll, clear,
+    getAll, getRecent, getSince, lastSeq, getByUsers, find, stats
+  };
+})(globalThis);

@@ -24,6 +24,7 @@ PACKAGE_FILES = frozenset({
     "background-capture.js",
     "auto-program-schedules.js",
     "auto-user-tags.js",
+    "comment-store.js",
     "comment-tools.js",
     "csv-export.js",
     "content.js",

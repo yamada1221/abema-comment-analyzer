@@ -3,12 +3,12 @@
   async function apply(command) {
     return navigator.locks.request('abema-learning-memory', async () => {
       const selectedOperation = command.type === 'SELECT_LEARNING_COMMENT' || command.type === 'REMOVE_LEARNING_COMMENT';
-      const d = await chrome.storage.local.get(selectedOperation ? [...keys, 'comments'] : keys);
+      const d = await chrome.storage.local.get(keys);
       if (selectedOperation) {
         const previous = ABEMACommentLearning.normalizeSelectedSamples(d.learningSelectedSamples);
         let next;
         if (command.type === 'SELECT_LEARNING_COMMENT') {
-          const comment = (d.comments || []).find(c => ABEMACommentLearning.selectedCommentKey(c) === command.commentKey);
+          const comment = await ABEMACommentStore.find(c => ABEMACommentLearning.selectedCommentKey(c) === command.commentKey);
           if (!comment) throw new Error('コメントが保存履歴にありません。画面を更新してから指定してください。');
           next = ABEMACommentLearning.addSelectedSample(previous, comment);
         } else {

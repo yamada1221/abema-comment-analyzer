@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { chromium } = require('playwright');
-const { waitForStorage } = require('./helpers.cjs');
+const { waitForStorage, readStorage, writeStorage } = require('./helpers.cjs');
 
 test('a real Chrome backup import needs consent before restoring recording', {timeout:60000}, async () => {
   const root = path.resolve(process.env.ABEMA_PACKAGE_SMOKE_DIR || path.join(__dirname, '../..'));
@@ -16,10 +16,10 @@ test('a real Chrome backup import needs consent before restoring recording', {ti
       await context.waitForEvent('serviceworker', { timeout:15000 });
     const id = new URL(worker.url()).host;
     await waitForStorage(worker, 'captureEnabled', s => s.captureEnabled === false);
-    await worker.evaluate(() => chrome.storage.local.set({
+    await writeStorage(worker, {
       captureEnabled: false,
       comments: [{ id:'original',userId:'old',message:'keep',createdAtMs:Date.now() }]
-    }));
+    });
     const page = await context.newPage();
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -36,7 +36,7 @@ test('a real Chrome backup import needs consent before restoring recording', {ti
     };
     const protectedKeys = ['comments', 'captureEnabled', 'userTags', 'mutedUsers',
       'moderationSettings', 'autoProgramSettings', 'lastTransferImportAt'];
-    const before = await worker.evaluate(keys => chrome.storage.local.get(keys), protectedKeys);
+    const before = await readStorage(worker, protectedKeys);
     let unexpectedPrompts = 0;
     const dismissUnexpected = dialog => { unexpectedPrompts++; return dialog.dismiss(); };
     page.on('dialog', dismissUnexpected);
@@ -48,7 +48,7 @@ test('a real Chrome backup import needs consent before restoring recording', {ti
         buffer:Buffer.from(JSON.stringify(invalid),'utf8') });
       await page.waitForFunction(() =>
         document.getElementById('transferStatus').textContent.includes('引継ぎに失敗'));
-      assert.deepEqual(await worker.evaluate(keys => chrome.storage.local.get(keys), protectedKeys), before);
+      assert.deepEqual(await readStorage(worker, protectedKeys), before);
     }
     page.off('dialog', dismissUnexpected);
     assert.equal(unexpectedPrompts, 0);
@@ -63,7 +63,7 @@ test('a real Chrome backup import needs consent before restoring recording', {ti
     await page.waitForFunction(() =>
       document.getElementById('transferStatus').textContent.includes('キャンセルしました'));
     assert.match(prompt, /コメント記録がON/);
-    let state=await worker.evaluate(() => chrome.storage.local.get(['captureEnabled','comments']));
+    let state=await readStorage(worker, ['captureEnabled','comments']);
     assert.equal(state.captureEnabled,false);
     assert.equal(state.comments[0].id,'original');
 
@@ -71,7 +71,7 @@ test('a real Chrome backup import needs consent before restoring recording', {ti
     await page.locator('#transferFile').setInputFiles(upload);
     await waitForStorage(worker,['captureEnabled','comments'],s =>
       s.captureEnabled === true && s.comments?.[0]?.id === 'imported');
-    state=await worker.evaluate(() => chrome.storage.local.get(['captureEnabled','comments']));
+    state=await readStorage(worker, ['captureEnabled','comments']);
     assert.equal(state.comments[0].id,'imported');
     await page.locator('tr[data-user="new"]').click();
     await page.locator('[data-learncomment]').click();

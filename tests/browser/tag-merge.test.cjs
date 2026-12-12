@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const { chromium } = require('playwright');
-const { waitForStorage } = require('./helpers.cjs');
+const { waitForStorage, readStorage, writeStorage } = require('./helpers.cjs');
 const root = path.resolve(__dirname, '../..');
 const payload = tags => ({ format: 'abema-comment-analyzer-tag-merge', version: 1, tags });
 const file = value => ({ name: 'tags.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(value)) });
@@ -25,13 +25,13 @@ test('bulk tag file preview, confirmation, limits and repeat import work in the 
       mutedUsers: ['kept'], moderationSettings: { enabled: false, ngWords: ['unchanged'] },
       autoProgramSettings: { enabled: false }, userTags: { a: ['識別用'], capped: names },
       autoTagExclusions: { a: ['new', 'other'], capped: ['overflow'] } };
-    await worker.evaluate(initial => chrome.storage.local.set(initial), initial);
+    await writeStorage(worker, initial);
     const page = await context.newPage(), errors = [];
     page.on('pageerror', error => errors.push(error.message));
     await page.goto(`chrome-extension://${id}/dashboard.html`);
     await page.waitForFunction(() => document.getElementById('total').textContent === '1');
     const keepKeys = ['comments', 'mutedUsers', 'moderationSettings', 'autoProgramSettings', 'captureEnabled'];
-    const before = await worker.evaluate(keys => chrome.storage.local.get(keys), keepKeys);
+    const before = await readStorage(worker, keepKeys);
     const input = payload({ a: ['new', '<b>タグ</b>'], capped: ['fits', 'overflow'], unknown: ['new'] });
     await page.locator('#tagMergeFile').setInputFiles(file(input));
     await page.waitForFunction(() => document.getElementById('tagMergeSummary').textContent.includes('3人に4個'));
@@ -55,7 +55,7 @@ test('bulk tag file preview, confirmation, limits and repeat import work in the 
     assert.deepEqual(saved.userTags.capped, [...names, 'fits']);
     assert.deepEqual(saved.userTags.unknown, ['new']);
     assert.deepEqual(saved.autoTagExclusions, { a: ['other'], capped: ['overflow'] });
-    assert.deepEqual(await worker.evaluate(keys => chrome.storage.local.get(keys), keepKeys), before);
+    assert.deepEqual(await readStorage(worker, keepKeys), before);
     assert.equal(await page.locator('#confirmTagMerge').isVisible(), false);
     await page.locator('#tagMergeFile').setInputFiles(file(input));
     await page.waitForFunction(() => document.getElementById('tagMergeSummary').textContent.includes('0人に0個'));
