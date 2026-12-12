@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { chromium } = require('playwright');
-const { waitForStorage } = require('./helpers.cjs');
+const { waitForStorage, readStorage, writeStorage } = require('./helpers.cjs');
 
 // Actual main-branch v0.13.1, before the opt-in and manual-stop changes.
 // CI needs checkout fetch-depth: 0. Never fetch a moving branch during this test.
@@ -70,6 +70,7 @@ for (const preference of [false, true, undefined]) {
           comments: [{ id: 'kept-comment', userId: 'sample', message: '更新前の保存コメント',
             createdAtMs: Date.now(), pageTitle: '更新確認用番組' }],
           userTags: { sample: ['引継ぎタグ'] }, mutedUsers: ['muted-account'],
+          learningMemory: { version:1, samples:[{userId:'muted-account', message:'学習サンプル', createdAtMs:Date.now()-1000}] },
           autoProgramSettings: { enabled: false, primaryEnabled: false,
             newsEnabled: false, cnnEnabled: false, startTime: '22:17', endTime: '23:12' },
           moderationSettings: { enabled: false, learningEnabled: false,
@@ -98,10 +99,13 @@ for (const preference of [false, true, undefined]) {
           s => s[EVENT_KEY]?.reason === 'update');
         assert.equal(event[EVENT_KEY].previousVersion, '0.13.1');
         assert.equal(await after.evaluate(() => chrome.runtime.getManifest().version), current.version);
-        const expected = { ...saved, captureEnabled: preference ?? true };
-        await waitForStorage(after, 'captureEnabled', s => s.captureEnabled === expected.captureEnabled);
-        assert.deepEqual(await after.evaluate(keys => chrome.storage.local.get(keys),
-          Object.keys(expected)), expected);
+        // v0.13.4 moves the old comments array into IndexedDB (storage schema 7).
+        const expected = { ...saved, captureEnabled: preference ?? true, storageSchemaVersion: 7 };
+        await waitForStorage(after, ['captureEnabled', 'storageSchemaVersion'], s =>
+          s.captureEnabled === expected.captureEnabled && s.storageSchemaVersion === 7);
+        assert.deepEqual(await readStorage(after, Object.keys(expected)), expected);
+        assert.equal((await after.evaluate(() => chrome.storage.local.get('comments'))).comments, undefined);
+        assert.equal((await after.evaluate(() => chrome.storage.local.get('learningMemory'))).learningMemory, undefined);
 
         const errors = [];
         const popup = await context.newPage();
@@ -119,7 +123,7 @@ for (const preference of [false, true, undefined]) {
         await dashboard.locator('tr[data-user="sample"]').waitFor();
         assert.match(await dashboard.locator('tr[data-user="sample"]').innerText(), /引継ぎタグ/);
         // Opening the updated UI must not reset the old data or preferences.
-        assert.deepEqual(await after.evaluate(keys => chrome.storage.local.get(keys),
+        assert.deepEqual(await readStorage(after,
           Object.keys(expected).filter(key => key !== 'installedExtensionVersion')),
         Object.fromEntries(Object.entries(expected).filter(([key]) => key !== 'installedExtensionVersion')));
         assert.deepEqual(errors, []);

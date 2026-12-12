@@ -4,7 +4,7 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { chromium } = require('playwright');
-const { waitForStorage } = require('./helpers.cjs');
+const { waitForStorage, readStorage, writeStorage } = require('./helpers.cjs');
 
 // Chromium using the same extension path and persistent profile approximates
 // closing and reopening the browser. This is not an update from a signed
@@ -41,9 +41,8 @@ test('saved comments and opt-out survive restart of a packaged extension',
       const worker = await getWorker(first);
       const id = new URL(worker.url()).host;
       await waitForStorage(worker, 'captureEnabled', s => s.captureEnabled === false);
-      await worker.evaluate(state => chrome.storage.local.set(state), saved);
-      assert.deepEqual(await worker.evaluate(keys => chrome.storage.local.get(keys),
-        Object.keys(saved)), saved);
+      await writeStorage(worker, saved);
+      assert.deepEqual(await readStorage(worker, Object.keys(saved)), saved);
       await first.close();
       first = null;
 
@@ -51,8 +50,8 @@ test('saved comments and opt-out survive restart of a packaged extension',
       const next = await getWorker(second);
       assert.equal(new URL(next.url()).host, id, 'extension identity changed across restart');
       await waitForStorage(next, 'comments', state => state.comments?.length === 1);
-      const restored = await next.evaluate(keys => chrome.storage.local.get(keys),
-        Object.keys(saved));
+      // Comments survive the restart in IndexedDB, other data in chrome.storage.local.
+      const restored = await readStorage(next, Object.keys(saved));
       assert.deepEqual(restored, saved);
       const page = await second.newPage();
       await page.goto(`chrome-extension://${id}/popup.html`);

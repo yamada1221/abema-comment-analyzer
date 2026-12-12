@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { commentStoreEnv } = require('./helpers/comment-store-env.cjs');
 
 const source = fs.readFileSync(path.join(__dirname, '../background.js'), 'utf8');
 const TARGET = 'https://abema.tv/now-on-air/abema-news';
@@ -15,14 +16,16 @@ function deferred() {
   return { promise, resolve };
 }
 
-function harness({ capture = true, initialTabs = [], settings = {}, readState } = {}) {
+function harness({ capture = true, initialTabs = [], settings = {}, readState, legacyComments } = {}) {
   const data = {
     autoProgramSettings: {
       enabled: true, keyword: '報道ステーション', url: TARGET,
       days: [0, 1, 2, 3, 4, 5, 6], startTime: '00:00', endTime: '02:00',
       closeOwnedTab: true, openActive: false, ...settings
     },
-    ...(capture === null ? {} : { captureEnabled: capture })
+    ...(capture === null ? {} : { captureEnabled: capture }),
+    // Pre-v0.13.4 storage: comments as an array in chrome.storage.local.
+    ...(legacyComments ? { comments: structuredClone(legacyComments) } : {})
   };
   data.autoProgramSettings = { newsEnabled: false, cnnEnabled: false, ...data.autoProgramSettings };
   let now = new Date(2026, 9, 6, 0, 30).getTime();
@@ -48,6 +51,7 @@ function harness({ capture = true, initialTabs = [], settings = {}, readState } 
       for (const key of typeof keys === 'string' ? [keys] : keys) delete data[key];
     }
   };
+  const env = commentStoreEnv({ state: data, local, legacy: !!legacyComments });
   class Clock extends Date {
     constructor(...args) { super(...(args.length ? args : [now])); }
     static now() { return now; }
@@ -58,7 +62,7 @@ function harness({ capture = true, initialTabs = [], settings = {}, readState } 
     ABEMACommentLearning: { updateMemory: memory => memory },
     navigator: { locks: { request: async (_name, operation) => operation() } },
     chrome: {
-      storage: { local, onChanged: event(changed) },
+      storage: { local: env.local, onChanged: event(changed) },
       alarms: { get: async () => undefined, clear: async () => {}, create: async () => {}, onAlarm: event(alarms) },
       runtime: { onInstalled: event(installed), onStartup: event([]), onMessage: event(messages) },
       tabs: {
@@ -78,6 +82,7 @@ function harness({ capture = true, initialTabs = [], settings = {}, readState } 
       }
     }
   });
+  env.install(context);
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../auto-program-schedules.js'), 'utf8'), context);
   for (const file of ['user-tags.js', 'comment-tools.js', 'auto-user-tags.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), context);
   vm.runInContext(source, context, { filename: 'background.js' });
@@ -89,6 +94,8 @@ function harness({ capture = true, initialTabs = [], settings = {}, readState } 
   });
   return {
     data, tabs, created, removed, updated, panelRequests, local,
+    storeReady: () => context.ABEMACommentStore.ready(),
+    storedComments: () => env.comments(),
     install: details => installed.forEach(callback => callback(details)),
     tick: options => context.tickAutoProgram(options),
     stop: () => send({ type: 'AUTO_PROGRAM_STOP_NOW' }),
@@ -312,6 +319,7 @@ test('overnight monitoring stays in one window across midnight', async () => {
 
 test('a failed queued operation does not block subsequent monitoring', async () => {
   const h = harness();
+  await h.storeReady();
   const get = h.local.get;
   let fail = true;
   h.local.get = async keys => {
@@ -471,13 +479,13 @@ test('updating an opted-out installation retains comments, tags, mutes and sched
   const originalSettings = { enabled: false, keyword: '既存番組',
     url: TARGET, days: [1, 3], startTime: '21:00', endTime: '23:00',
     newsEnabled: false, cnnEnabled: false };
-  const h = harness({ capture: false, settings: originalSettings });
-  h.data.comments = [{ id: 'persist', userId: 'u', message: '保存済み', createdAtMs: Date.now() }];
+  const legacyComments = [{ id: 'persist', userId: 'u', message: '保存済み', createdAtMs: Date.now() }];
+  const h = harness({ capture: false, settings: originalSettings, legacyComments });
   h.data.userTags = { u: ['継続利用'] };
   h.data.mutedUsers = ['muted'];
   h.data.learningSelectedSamples = [{ id: 'sample', userId: 'u', message: '資料' }];
   const before = structuredClone({
-    comments: h.data.comments, userTags: h.data.userTags, mutedUsers: h.data.mutedUsers,
+    userTags: h.data.userTags, mutedUsers: h.data.mutedUsers,
     learningSelectedSamples: h.data.learningSelectedSamples,
     autoProgramSettings: h.data.autoProgramSettings
   });
@@ -486,13 +494,17 @@ test('updating an opted-out installation retains comments, tags, mutes and sched
   assert.equal(h.data.captureEnabled, false);
   for (const [key, expected] of Object.entries(before))
     assert.deepEqual(h.data[key], expected, `changed user data: ${key}`);
+  // v0.13.4 moves the stored array into IndexedDB without losing a comment.
+  assert.deepEqual(await h.storedComments(), legacyComments);
+  assert.equal(h.data.comments, undefined);
+  assert.equal(h.data.storageSchemaVersion, 7);
   assert.equal(h.created.length, 0);
 
   // Browser updates are not a new extension installation.
   h.install({ reason: 'chrome_update' });
   await h.settle();
   assert.equal(h.data.captureEnabled, false);
-  assert.deepEqual(h.data.comments, before.comments);
+  assert.deepEqual(await h.storedComments(), legacyComments);
 });
 
 test('restoring disabled automation preserves the imported recording preference', async () => {

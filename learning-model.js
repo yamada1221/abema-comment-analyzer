@@ -34,7 +34,12 @@
     return set;
   }
 
-  const MAX_SELECTED_SAMPLES = 200;
+  const FREE_LIMITS = Object.freeze({ selectedSamples: 200, trainingUsers: 200 });
+  const PAID_LIMITS = Object.freeze({ selectedSamples: 1000, trainingUsers: 1000 });
+  const PER_USER = 40;
+  function limits(entitlement) {
+    return entitlement === 'paid' ? PAID_LIMITS : FREE_LIMITS;
+  }
   const SELECTED_MATCH_THRESHOLD = 0.70;
   const SELECTED_MIN_MATCHES = 2;
 
@@ -48,7 +53,7 @@
   // Explicit examples are independent of mute status and history retention.
   function normalizeSelectedSamples(value) {
     if (value === undefined) return { version: 1, samples: [] };
-    if (!value || value.version !== 1 || !Array.isArray(value.samples) || value.samples.length > MAX_SELECTED_SAMPLES) {
+    if (!value || value.version !== 1 || !Array.isArray(value.samples) || value.samples.length > PAID_LIMITS.selectedSamples) {
       throw new Error('指定した学習コメントの保存形式が正しくありません。');
     }
     const samples = new Map();
@@ -68,7 +73,12 @@
     return { version: 1, samples: [...samples.values()] };
   }
 
-  function addSelectedSample(value, comment, now = Date.now()) {
+  function activeSelectedSamples(value, entitlement) {
+    const {samples} = normalizeSelectedSamples(value);
+    return {version: 1, samples: samples.slice(0, limits(entitlement).selectedSamples)};
+  }
+
+  function addSelectedSample(value, comment, now = Date.now(), entitlement) {
     const current = normalizeSelectedSamples(value);
     const sample = normalizeSelectedSamples({ version: 1, samples: [{
       // Keep the same ID precedence as selectedCommentKey, including restored metadata.
@@ -77,30 +87,46 @@
       selectedAt: now
     }] }).samples[0];
     if (current.samples.some(c => c.key === sample.key)) return current;
-    if (current.samples.length >= MAX_SELECTED_SAMPLES) throw new Error(`学習コメントは${MAX_SELECTED_SAMPLES}件までです。不要な指定を解除してください。`);
+    const limit = limits(entitlement).selectedSamples;
+    if (current.samples.length >= limit) throw new Error(`学習コメントは${limit}件までです。不要な指定を解除してください。`);
     return { version: 1, samples: [...current.samples, sample] };
   }
 
   // Bounded, normalized samples; no raw page titles or full comment archive.
-  function updateMemory(memory, comments, mutedUsers, excludedUsers = [], now = Date.now()) {
+  function updateMemory(memory, comments, mutedUsers, excludedUsers = [], now = Date.now(), {entitlement, trainingOnly = false} = {}) {
+    const limit = limits(entitlement).trainingUsers;
     const allowed = new Set((mutedUsers || []).map(String));
     for (const id of excludedUsers) allowed.delete(String(id));
     const grouped = new Map();
-    const samples = Array.isArray(memory?.samples) ? memory.samples : [];
-    for (const c of [...samples, ...(Array.isArray(comments) ? comments : [])]) {
+    function collect(c) {
       const userId = String(c?.userId || '');
       const time = Number(c?.createdAtMs || c?.observedAt || 0);
       const message = normalizeMessage(c?.message);
       if (!allowed.has(userId) || userId.length > 128 || !message ||
-          !Number.isFinite(time) || time <= 0 || time > now || now - time > 180 * 86400000) continue;
+          !Number.isFinite(time) || time <= 0 || time > now || now - time > 180 * 86400000) return;
       if (!grouped.has(userId)) grouped.set(userId, new Map());
       // Re-reading the same comment must not refresh its age or increase its weight.
       grouped.get(userId).set(JSON.stringify([time, message]), { userId, message, createdAtMs: time });
     }
-    const users = [...grouped.values()].map(items => [...items.values()]
-      .sort((a,b) => a.createdAtMs - b.createdAtMs || a.message.localeCompare(b.message)).slice(-40))
-      .sort((a,b) => b[b.length-1].createdAtMs - a[a.length-1].createdAtMs).slice(0, 200);
-    return { version: 1, samples: users.flat() };
+    function rankedGroups() {
+      return [...grouped.values()].map(items => [...items.values()]
+        .sort((a,b) => a.createdAtMs - b.createdAtMs || a.message.localeCompare(b.message)).slice(-PER_USER))
+        .sort((a,b) => b[b.length-1].createdAtMs - a[a.length-1].createdAtMs);
+    }
+    if (Array.isArray(memory?.samples)) memory.samples.forEach(collect);
+    let inactive = [];
+    if (grouped.size > limit) {
+      // A downgrade freezes overflow sources at their last stored samples. They
+      // still follow the usual expiry, unmute and exclusion rules above.
+      const saved = rankedGroups().slice(0, PAID_LIMITS.trainingUsers);
+      inactive = saved.slice(limit);
+      allowed.clear();
+      for (const list of saved.slice(0, limit)) allowed.add(list[0].userId);
+      for (const id of grouped.keys()) if (!allowed.has(id)) grouped.delete(id);
+    }
+    if (Array.isArray(comments)) comments.forEach(collect);
+    const active = rankedGroups().slice(0, limit);
+    return { version: 1, samples: (trainingOnly ? active : active.concat(inactive)).flat() };
   }
 
   function buildProfiles(comments, maxCommentsPerUser) {
@@ -279,14 +305,15 @@
 
   function analyze(comments, mutedUsers, whitelistUsers, options = {}) {
     const settings = { ...DEFAULTS, ...options };
-    const currentProfiles = buildProfiles(comments, Math.max(5, Number(settings.learningMaxCommentsPerUser) || 40));
+    const currentProfiles = buildProfiles(comments, Math.min(PER_USER, Math.max(5, Number(settings.learningMaxCommentsPerUser) || PER_USER)));
     const muted = new Set((mutedUsers || []).map(String));
     const trainingExcluded = new Set((settings.learningTrainingExcludedUsers || []).map(String));
     const whitelist = new Set((whitelistUsers || []).map(String));
-    const selected = normalizeSelectedSamples(settings.learningSelectedSamples);
+    const selected = activeSelectedSamples(settings.learningSelectedSamples, settings.entitlement);
     if (selected.samples.length) return analyzeSelected(currentProfiles, selected, muted, whitelist, settings);
     const now = Number(options.now) || Date.now();
-    const memory = updateMemory(options.learningMemory, comments, [...muted], [...trainingExcluded, ...whitelist], now);
+    const memory = updateMemory(options.learningMemory, comments, [...muted], [...trainingExcluded, ...whitelist], now,
+      {entitlement: settings.entitlement, trainingOnly: true});
     const profiles = new Map(currentProfiles);
     for (const id of muted) profiles.delete(id);
     for (const [id, profile] of buildProfiles(memory.samples, 40)) profiles.set(id, profile);
@@ -361,6 +388,6 @@
   }
 
   globalThis.ABEMACommentLearning = { analyze, normalizeMessage, updateMemory,
-    selectedCommentKey, normalizeSelectedSamples, addSelectedSample,
-    MAX_SELECTED_SAMPLES, SELECTED_MATCH_THRESHOLD, SELECTED_MIN_MATCHES };
+    selectedCommentKey, normalizeSelectedSamples, activeSelectedSamples, addSelectedSample, limits, PER_USER,
+    SELECTED_MATCH_THRESHOLD, SELECTED_MIN_MATCHES };
 })();

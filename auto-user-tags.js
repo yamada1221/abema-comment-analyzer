@@ -39,12 +39,15 @@
 
   function refresh() {
     queue = queue.catch(() => {}).then(() => navigator.locks.request('abema-comment-analyzer-user-tags', async () => {
-      const data = await chrome.storage.local.get(['comments', 'userTags', 'autoTagExclusions', 'autoTagSettings',
+      const data = await chrome.storage.local.get(['userTags', 'autoTagExclusions', 'autoTagSettings',
         'autoLabelSettings', 'moderationSettings', 'storageSchemaVersion']);
-      if (Number(data.storageSchemaVersion) > 6) return;
+      if (Number(data.storageSchemaVersion) > ABEMACommentStore.STORAGE_SCHEMA_VERSION) return;
+      // Tags are only ever added, so older comments were tagged when they were new.
+      // Scan the analysis window (30 days / 100,000) rather than the whole history.
+      const comments = await ABEMACommentStore.getRecent();
       const settings = data.autoTagSettings === undefined && data.autoLabelSettings !== undefined
         ? tools.migrateLabelSettings(data.autoLabelSettings) : tools.normalizeTagSettings(data.autoTagSettings);
-      const next = assign(Array.isArray(data.comments) ? data.comments : [], data.userTags,
+      const next = assign(comments, data.userTags,
         data.autoTagExclusions, settings, data.moderationSettings);
       const update = {};
       if (data.autoTagSettings === undefined) update.autoTagSettings = settings;
@@ -57,10 +60,14 @@
   function start() {
     if (!started) {
       started = true;
+      const run = () => refresh().catch(error => console.warn('[ABEMA] Auto tags save failed:', error));
+      // Comment saves are frequent; tag every comment batch at most every 30-120 s (#27).
+      const runSoon = tools.coalesce(run, { delayMs: 30000, maxWaitMs: 120000 });
       chrome.storage.onChanged.addListener((changes, area) => {
-        if (area === 'local' && ['comments', 'autoTagSettings', 'moderationSettings', 'lastTransferImportAt'].some(key => changes[key])) {
-          refresh().catch(error => console.warn('[ABEMA] Auto tags save failed:', error));
-        }
+        if (area !== 'local') return;
+        const revision = changes[ABEMACommentStore.REVISION_KEY]?.newValue;
+        if (['autoTagSettings', 'moderationSettings', 'lastTransferImportAt'].some(key => changes[key]) || revision?.kind === 'reset') run();
+        else if (revision) runSoon();
       });
     }
     return refresh();

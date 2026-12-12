@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ABEMAコメント分析（非公式）",
-  "version": "0.13.3",
+  "version": "0.13.4",
   "description": "ABEMAのコメントを端末内に記録し、本文検索・投稿者タグ・リプレイ・ミュートができる非公式拡張機能です。",
   "permissions": [
     "storage",
@@ -47,7 +47,6 @@
       ],
       "js": [
         "comment-tools.js",
-        "learning-model.js",
         "content.js"
       ],
       "css": [

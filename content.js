@@ -27,8 +27,20 @@
   let queue = [];
   let captureEnabled = false;
   let flushAgain = false;
+  // A forced save (heartbeat / hidden / pagehide) requested while another save is in flight.
+  let forceAgain = false;
   let lastEventFlushAt = 0;
   let flushing = false;
+  // Save cadence (#27). Each save makes the service worker touch the full history,
+  // so batch more per message and back off while the worker is restarting.
+  const FLUSH_INTERVAL_MS = 5000;
+  const FLUSH_BATCH = 50;
+  const RETRY_BASE_MS = 1000;
+  const RETRY_MAX_MS = 30000;
+  let lastFlushAt = 0;
+  let failureStreak = 0;
+  let retryAt = 0;
+  let drainTimer = null;
   let savingCount = 0;
   let contextValid = true;
   let moderation = { ...DEFAULT_MODERATION };
@@ -174,7 +186,7 @@
   }
 
   function scheduleLearningAnalysis(delay = 8000) {
-    if (!moderation.learningEnabled || !globalThis.ABEMACommentLearning || !isContextValid()) return;
+    if (!moderation.learningEnabled || !isContextValid()) return;
     if (learningTimer) return;
     learningTimer = setTimeout(() => {
       learningTimer = null;
@@ -182,55 +194,15 @@
     }, Math.max(0, delay));
   }
 
+  // The analysis runs once in the service worker on the stored history (IndexedDB is
+  // not reachable from content scripts); this tab only asks for it.
   async function runLearningAnalysis() {
-    if (learningRunning || !moderation.learningEnabled || !globalThis.ABEMACommentLearning || !isContextValid()) return;
+    if (learningRunning || !moderation.learningEnabled || !isContextValid()) return;
     learningRunning = true;
     lastLearningRun = Date.now();
     try {
-      const data = await chrome.storage.local.get(['comments', 'mutedUsers', 'autoMuteLog', 'learningAutoMutedUsers', 'learningMemory', 'learningSelectedSamples']);
-      const allMuted = (data.mutedUsers || []).map(String);
-      const learnedAuto = new Set((data.learningAutoMutedUsers || []).map(String));
-      const result = ABEMACommentLearning.analyze(
-        Array.isArray(data.comments) ? data.comments : [],
-        allMuted,
-        moderation.whitelistUsers || [],
-        { ...moderation, learningMemory: data.learningMemory, learningSelectedSamples: data.learningSelectedSamples,
-          learningTrainingExcludedUsers: [...learnedAuto] }
-      );
-
-      const update = {
-        learningStatus: {
-          ready: !!result.ready,
-          reason: result.reason || '',
-          trainingUsers: result.trainingUsers || 0,
-          normalUsers: result.normalUsers || 0,
-          analyzedUsers: result.analyzedUsers || 0,
-          candidateCount: result.candidates?.length || 0,
-          mode: result.mode || 'muted-users',
-          selectedSamples: result.selectedSamples || 0,
-          updatedAt: Date.now()
-        }
-      };
-
-      if (result.ready && moderation.learningAutoMute) {
-        const threshold = Math.max(
-          Number(moderation.learningCandidateThreshold || 0.25),
-          Number(moderation.learningAutoMuteThreshold || 0.40)
-        );
-        const entries = (result.candidates || []).filter(candidate => candidate.score >= threshold).map(candidate => ({
-          userId: candidate.userId, learned: true,
-          reason: `学習型ミュート 類似度 ${(candidate.score * 100).toFixed(1)}%`,
-          message: (candidate.sample || []).join(' / '), commentAt: Date.now(),
-          pageTitle: document.title, patterns: candidate.patterns || [],
-          ...(candidate.evidence ? { evidence: candidate.evidence, source: candidate.source } : {})
-        }));
-        if (entries.length) {
-          const saved = await chrome.runtime.sendMessage({ source: SOURCE, type: 'APPLY_AUTO_MUTE', entries });
-          if (!saved?.ok) throw new Error(saved?.error || '学習型ミュートの保存に失敗しました');
-        }
-      }
-
-      await chrome.storage.local.set(update);
+      const result = await chrome.runtime.sendMessage({ source: SOURCE, type: 'RUN_LEARNING_ANALYSIS', moderation, pageTitle: document.title });
+      if (!result?.ok) throw new Error(result?.error || '学習型ミュートの分析に失敗しました');
     } catch (error) {
       if (!invalidateContext(error)) console.warn('[ABEMA Comment Analyzer] learned mute analysis failed:', error);
     } finally {
@@ -254,32 +226,68 @@
     }
   }
 
-  async function flush() {
+  function isTransientMessagingError(error) {
+    const message = String(error?.message || error || '');
+    return message.includes('Receiving end does not exist') ||
+      message.includes('message channel closed') ||
+      message.includes('message port closed');
+  }
+
+  function scheduleDrain(delay) {
+    if (drainTimer || !queue.length) return;
+    drainTimer = setTimeout(() => { drainTimer = null; flush(); }, Math.max(0, delay));
+  }
+
+  // force: heartbeat / visibility / pagehide may skip the interval and retry wait.
+  async function flush({ force = false } = {}) {
     if (!isContextValid()) {
       contextValid = false;
       queue = [];
       return;
     }
-    if (flushing) { flushAgain = true; return; }
+    if (flushing) { flushAgain = true; if (force) forceAgain = true; return; }
     if (queue.length === 0) return;
+    if (!force && Date.now() < retryAt) { scheduleDrain(retryAt - Date.now()); return; }
     flushAgain = false;
     flushing = true;
+    lastFlushAt = Date.now();
     const batch = queue.splice(0, queue.length);
     savingCount = batch.length;
+    let saved = false;
     try {
       const result = await chrome.runtime.sendMessage({ source: SOURCE, type: 'APPEND_CAPTURED_COMMENTS', comments: batch });
       if (!result?.ok) throw new Error(result?.error || 'Comment save was not acknowledged');
+      saved = true;
+      if (failureStreak) console.warn(`[ABEMA Comment Analyzer] comment save recovered after ${failureStreak} failed attempt(s)`);
+      failureStreak = 0;
+      retryAt = 0;
       if (result.skipped) return;
       if (moderation.learningEnabled && Date.now() - lastLearningRun > 12000) scheduleLearningAnalysis(3000);
     } catch (error) {
       if (!invalidateContext(error)) {
         if (captureEnabled) queue = batch.concat(queue);
-        console.warn('[ABEMA Comment Analyzer] flush failed; will retry:', error);
+        failureStreak++;
+        const wait = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** (failureStreak - 1));
+        retryAt = Date.now() + wait;
+        // The service worker restarting under load is expected; log the first failure of a streak only.
+        if (failureStreak === 1 || !isTransientMessagingError(error)) {
+          console.warn(`[ABEMA Comment Analyzer] flush failed; will retry in ${Math.round(wait / 1000)}s:`, error);
+        }
       }
     } finally {
       flushing = false;
       savingCount = 0;
-      if (flushAgain) { flushAgain = false; flush(); }
+      const forceNext = forceAgain;
+      forceAgain = false;
+      if (flushAgain || queue.length) {
+        flushAgain = false;
+        // Carry a forced request made during this save over to the remainder: timers may
+        // never fire again after pagehide/hidden. After a failure, keep the back-off instead
+        // of retrying immediately in a loop.
+        if (forceNext && saved) flush({ force: true });
+        else if (queue.length >= FLUSH_BATCH && Date.now() >= retryAt) flush();
+        else scheduleDrain(Math.max(retryAt, lastFlushAt + FLUSH_INTERVAL_MS) - Date.now());
+      }
     }
   }
 
@@ -396,7 +404,8 @@
       const reason = moderationReason(comment);
       if (reason) autoMute(comment, reason);
       // Incoming events are not subject to hidden-tab timer throttling.
-      if (flushing || queue.length >= 20 || Date.now() - lastEventFlushAt >= 1500) {
+      if (flushing) flushAgain = true;
+      else if (queue.length >= FLUSH_BATCH || Date.now() - lastEventFlushAt >= FLUSH_INTERVAL_MS) {
         lastEventFlushAt = Date.now();
         flush();
       }
@@ -420,7 +429,7 @@
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (!message || message.source !== SOURCE) return;
       if (message.type === 'CAPTURE_HEARTBEAT') {
-        flush().then(() => sendResponse({ ok: true, pending: queue.length + savingCount, enabled: captureEnabled }));
+        flush({ force: true }).then(() => sendResponse({ ok: true, pending: queue.length + savingCount, enabled: captureEnabled }));
         return true;
       } else if (message.type === 'AUTO_PROGRAM_STATE_REQUEST') {
         sendResponse(detectProgramKeyword(message.keyword));
@@ -445,7 +454,7 @@
       if (changes.captureEnabled) {
         captureEnabled = changes.captureEnabled.newValue === true;
         postToPage('SET_CAPTURE_ENABLED', { enabled: captureEnabled });
-        if (!captureEnabled) { queue = []; userActivity.clear(); lastNonEmojiAt.clear(); }
+        if (!captureEnabled) { queue = []; forceAgain = false; failureStreak = 0; retryAt = 0; userActivity.clear(); lastNonEmojiAt.clear(); }
       }
       if (changes.mutedUsers) {
         mutedUsersCache = new Set((changes.mutedUsers.newValue || []).map(String));
@@ -459,7 +468,7 @@
         lastNonEmojiAt.clear();
         scheduleLearningAnalysis(500);
       }
-      if (changes.learningMemory || changes.learningSelectedSamples) scheduleLearningAnalysis(500);
+      if (changes.learningMemoryRevision || changes.learningSelectedSamples || changes.entitlement) scheduleLearningAnalysis(500);
       if (changes.learningRebuildRequest) scheduleLearningAnalysis(0);
     });
   }
@@ -471,10 +480,10 @@
       clearInterval(timer);
       return;
     }
-    flush();
-  }, 1500);
+    if (Date.now() - lastFlushAt >= FLUSH_INTERVAL_MS) flush();
+  }, 1000);
 
-  document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
-  window.addEventListener('pagehide', () => flush());
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flush({ force: true }); });
+  window.addEventListener('pagehide', () => flush({ force: true }));
   loadRuntimeSettings();
 })();

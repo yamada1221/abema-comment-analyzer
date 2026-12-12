@@ -4,16 +4,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { JSDOM } = require('jsdom');
+const { commentStoreEnv, idleAll } = require('./helpers/comment-store-env.cjs');
 const root = path.join(__dirname, '..');
 const clone = value => JSON.parse(JSON.stringify(value));
-const settle = () => new Promise(resolve => setTimeout(resolve, 15));
+const settle = () => new Promise(resolve => setTimeout(resolve, 15)).then(idleAll);
 
 function storage(initial = {}) {
   const state = clone(initial), listeners = [], locks = new Map();
-  return {
-    state,
-    listeners,
-    local: {
+  const raw = {
       async get(keys) {
         const list = typeof keys === 'string' ? [keys] : keys || Object.keys(state);
         return clone(Object.fromEntries(list.filter(key => Object.hasOwn(state, key)).map(key => [key, state[key]])));
@@ -27,8 +25,21 @@ function storage(initial = {}) {
           }
         }
         for (const listener of listeners) listener(changes, 'local');
+      },
+      async remove(keys) {
+        const changes = {};
+        for (const key of typeof keys === 'string' ? [keys] : keys) {
+          if (Object.hasOwn(state, key)) { changes[key] = { oldValue: state[key] }; delete state[key]; }
+        }
+        if (Object.keys(changes).length) for (const listener of listeners) listener(changes, 'local');
       }
-    },
+  };
+  const env = commentStoreEnv({ state, local: raw });
+  return {
+    state,
+    listeners,
+    env,
+    local: env.local,
     lock(name, callback) {
       const next = (locks.get(name) || Promise.resolve()).then(callback);
       locks.set(name, next.catch(() => {}));
@@ -37,7 +48,7 @@ function storage(initial = {}) {
   };
 }
 
-async function dashboard(store) {
+async function dashboard(store, options = {}) {
   const dom = new JSDOM(fs.readFileSync(path.join(root, 'dashboard.html'), 'utf8'), {
     url: 'https://extension.test/dashboard.html', runScripts: 'outside-only'
   });
@@ -50,18 +61,21 @@ async function dashboard(store) {
   w.HTMLCanvasElement.prototype.getContext = () => ({ clearRect() {}, fillRect() {}, fillText() {} });
   w.HTMLElement.prototype.scrollIntoView = () => {};
   w.confirm = () => true;
-  for (const file of ['user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'comment-tools.js', 'auto-user-tags.js', 'dashboard-explorer.js', 'csv-export.js', 'dashboard.js']) w.eval(fs.readFileSync(path.join(root, file), 'utf8'));
+  if (options.boundsRefreshMs) w.ABEMA_STORE_BOUNDS_REFRESH_MS = options.boundsRefreshMs;
+  store.env.install(w);
+  for (const file of ['user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'comment-tools.js', 'auto-user-tags.js', 'tag-merge.js', 'dashboard-explorer.js', 'csv-export.js', 'dashboard.js']) w.eval(fs.readFileSync(path.join(root, file), 'utf8'));
+  await w.ABEMADashboardReady;
   await settle();
-  assert.equal(w.document.getElementById('versionInfo').textContent, 'v0.11.0 / 保存形式 6');
+  assert.equal(w.document.getElementById('versionInfo').textContent, 'v0.11.0 / 保存形式 7');
   assert.doesNotMatch(w.document.getElementById('transferStatus').textContent, /失敗/);
   const el = id => w.document.getElementById(id);
   const input = value => { el('userTagsInput').value = value; el('userTagsInput').dispatchEvent(new w.Event('input')); };
   return { w, el, input, close: () => w.close() };
 }
 
-function fixture() {
+function fixture(adjust = data => data) {
   const now = Date.now();
-  return storage({
+  return storage(adjust({
     storageSchemaVersion: 1, installedExtensionVersion: '0.7.0',
     comments: [
       { id: 'a', userId: 'user-a', message: 'test A', createdAtMs: now - 2000 },
@@ -69,8 +83,147 @@ function fixture() {
     ],
     mutedUsers: ['muted-existing'], moderationSettings: { ngWords: ['existing'] },
     captureEnabled: true, autoProgramSettings: { enabled: false, keyword: '番組' }
-  });
+  }));
 }
+
+const tagMergeFile = tags => ({ text: async () => JSON.stringify({ format: 'abema-comment-analyzer-tag-merge', version: 1, tags }) });
+
+test('a delayed incremental read cannot resurrect comments after a concurrent reset', async () => {
+  const store = fixture(), page = await dashboard(store);
+  try {
+    await store.env.testStore.append([{ id: 'late', userId: 'u', message: 'late', createdAtMs: Date.now() }]);
+    const getSince = page.w.ABEMACommentStore.getSince;
+    let release, captured;
+    const snapshotReady = new Promise(resolve => captured = resolve);
+    const blocked = new Promise(resolve => release = resolve);
+    let first = true;
+    page.w.ABEMACommentStore.getSince = async (...args) => {
+      const result = await getSince(...args);
+      if (first) { first = false; captured(); await blocked; }
+      return result;
+    };
+    const oldRead = page.w.load(false);
+    await snapshotReady;
+    await store.local.set({ comments: [] });
+    // Give the reset-triggered load a turn; the old read is still awaiting its result.
+    await settle();
+    release();
+    await oldRead; await page.w.load(false); await settle();
+    assert.equal(page.el('total').textContent, '0');
+    assert.deepEqual(await store.env.comments(), []);
+  } finally { page.close(); }
+});
+const withoutTagData = state => Object.fromEntries(Object.entries(clone(state)).filter(([key]) => !['userTags', 'autoTagExclusions'].includes(key)));
+
+test('bulk tag preview writes nothing, confirmed import preserves non-tag data and is idempotent', async () => {
+  const store = fixture();
+  store.state.userTags = { 'user-a': ['keep'] };
+  store.state.autoTagExclusions = { 'user-a': ['new', 'other'] };
+  const page = await dashboard(store);
+  try {
+    const before = clone(store.state);
+    const file = tagMergeFile({ 'user-a': ['new', '<script>test</script>'], unknown: ['new'] });
+    await page.w.importTagMergeFile(file);
+    assert.deepEqual(store.state, before);
+    assert.match(page.el('tagMergeSummary').textContent, /2人に3個/);
+    assert.equal(page.el('tagMergeCounts').querySelector('script'), null);
+    await page.el('confirmTagMerge').onclick(); await settle();
+    assert.deepEqual(store.state.userTags, { 'user-a': ['keep', 'new', '<script>test</script>'], unknown: ['new'] });
+    assert.deepEqual(store.state.autoTagExclusions, { 'user-a': ['other'] });
+    assert.deepEqual(withoutTagData(store.state), withoutTagData(before));
+    assert.match(page.el('tagMergeStatus').textContent, /追加完了/);
+    assert.equal(page.el('tagMergeConfirmControls').hidden, true);
+    await page.w.importTagMergeFile(file);
+    assert.equal(page.el('confirmTagMerge').disabled, true);
+    assert.match(page.el('tagMergeSummary').textContent, /0人に0個/);
+  } finally { page.close(); }
+});
+
+test('bulk tags require confirmation again after target changes and preserve unrelated concurrent edits', async () => {
+  const store = fixture(), page = await dashboard(store);
+  try {
+    await page.w.importTagMergeFile(tagMergeFile({ 'user-a': ['new'] }));
+    await store.local.set({ userTags: { 'user-a': ['concurrent'], other: ['kept'] } });
+    await page.el('confirmTagMerge').onclick();
+    assert.deepEqual(store.state.userTags, { 'user-a': ['concurrent'], other: ['kept'] });
+    assert.match(page.el('tagMergeStatus').textContent, /もう一度/);
+    await store.local.set({ userTags: { ...store.state.userTags, untouched: ['latest'] } });
+    await page.el('confirmTagMerge').onclick();
+    assert.deepEqual(store.state.userTags, { 'user-a': ['concurrent', 'new'], other: ['kept'], untouched: ['latest'] });
+  } finally { page.close(); }
+});
+
+test('bulk tags show capped users and omitted names before and after saving', async () => {
+  const store = fixture();
+  store.state.userTags = { 'user-a': Array.from({ length: 11 }, (_, i) => `tag${i}`) };
+  const page = await dashboard(store);
+  try {
+    await page.w.importTagMergeFile(tagMergeFile({ 'user-a': ['fits', 'omitted'] }));
+    assert.match(page.el('tagMergeSummary').textContent, /1人に1個/);
+    assert.match(page.el('tagMergeSkippedList').textContent, /user-a: omitted/);
+    assert.equal(page.el('tagMergeSkipped').hidden, false);
+    await page.el('confirmTagMerge').onclick();
+    assert.equal(store.state.userTags['user-a'].length, 12);
+    assert.equal(store.state.userTags['user-a'].at(-1), 'fits');
+    assert.match(page.el('tagMergeSkippedList').textContent, /omitted/);
+  } finally { page.close(); }
+});
+
+test('bulk tags cancel, malformed files and future schema never apply a stale preview', async () => {
+  const store = fixture(), page = await dashboard(store);
+  try {
+    const before = clone(store.state);
+    await page.w.importTagMergeFile(tagMergeFile({ 'user-a': ['new'] }));
+    page.el('cancelTagMerge').onclick();
+    await page.el('confirmTagMerge').onclick();
+    assert.deepEqual(store.state, before);
+    for (const text of ['not JSON', JSON.stringify({ format: 'abema-comment-analyzer-transfer', version: 1, tags: {} }),
+      JSON.stringify({ format: 'abema-comment-analyzer-tag-merge', version: 1, tags: { a: [1] } })]) {
+      await page.w.importTagMergeFile(tagMergeFile({ 'user-a': ['new'] }));
+      await page.w.importTagMergeFile({ text: async () => text });
+      await page.el('confirmTagMerge').onclick();
+      assert.match(page.el('tagMergeStatus').textContent, /失敗/);
+      assert.deepEqual(store.state, before);
+    }
+    await page.w.importTagMergeFile(tagMergeFile({ 'user-a': ['new'] }));
+    store.state.storageSchemaVersion = 99;
+    await page.el('confirmTagMerge').onclick();
+    assert.match(page.el('tagMergeStatus').textContent, /新しい保存形式/);
+    assert.deepEqual(store.state.userTags, before.userTags);
+  } finally { page.close(); }
+});
+
+test('failed bulk tag writes remain retryable without changing stored tags', async () => {
+  const store = fixture(), page = await dashboard(store);
+  try {
+    const before = clone(store.state);
+    await page.w.importTagMergeFile(tagMergeFile({ 'user-a': ['new'] }));
+    const write = store.local.set;
+    let fail = true;
+    store.local.set = async update => {
+      if (fail && update.userTags) { fail = false; throw new Error('disk full'); }
+      return write(update);
+    };
+    await page.el('confirmTagMerge').onclick();
+    assert.deepEqual(store.state.userTags, before.userTags);
+    assert.equal(page.el('confirmTagMerge').disabled, false);
+    assert.match(page.el('tagMergeStatus').textContent, /disk full/);
+    await page.el('confirmTagMerge').onclick();
+    assert.deepEqual(store.state.userTags['user-a'], ['new']);
+  } finally { page.close(); }
+});
+
+test('only the newest selected bulk tag file can be confirmed', async () => {
+  const store = fixture(), page = await dashboard(store);
+  try {
+    let release;
+    const first = page.w.importTagMergeFile({ text: () => new Promise(resolve => release = resolve) });
+    await page.w.importTagMergeFile(tagMergeFile({ 'user-b': ['latest'] }));
+    release(await tagMergeFile({ 'user-a': ['old'] }).text()); await first;
+    await page.el('confirmTagMerge').onclick();
+    assert.deepEqual(store.state.userTags, { 'user-b': ['latest'] });
+  } finally { page.close(); }
+});
 
 test('select and revoke one comment, retain it after history expiry, and transfer it', async () => {
   const store=fixture(),page=await dashboard(store);
@@ -144,7 +297,7 @@ test('selected-example recommendation displays source and matching posts without
 });
 
 test('HTML-looking selected comments are escaped in detail and saved-example list', async () => {
-  const store=fixture();store.state.comments[0].message='<img src=x onerror=alert(1)>';
+  const store=fixture(data=>{data.comments[0].message='<img src=x onerror=alert(1)>';return data;});
   const page=await dashboard(store);
   try {
     page.w.selectUser('user-a');await page.w.document.querySelector('[data-learncomment]').onclick();await settle();
@@ -157,7 +310,7 @@ test('upgrade, edit, filter, refresh, export and expiry preserve user data', asy
   const store = fixture(), page = await dashboard(store);
   const { w, el, input } = page;
   try {
-    assert.equal(store.state.storageSchemaVersion, 6);
+    assert.equal(store.state.storageSchemaVersion, 7);
     w.selectUser('user-a');
     input(' 要観察、定型文,要観察');
     await w.saveUserTags();
@@ -265,7 +418,7 @@ test('malformed transfers never overwrite any existing data', async t => {
   });
 });
 
-test('learning-memory imports enforce the 200-user x 40-comment maximum', async () => {
+test('learning-memory imports enforce the archive maximum of 1000 users and 40 samples each', async () => {
   const store = fixture(), page = await dashboard(store);
   try {
     const saved = clone(store.state);
@@ -274,7 +427,7 @@ test('learning-memory imports enforce the 200-user x 40-comment maximum', async 
     const transfer = {
       format: 'abema-comment-analyzer-transfer',
       schemaVersion: 6,
-      data: { learningMemory: { version: 1, samples: Array(8001).fill(one) } }
+      data: { learningMemory: { version: 1, samples: Array(41).fill(one) } }
     };
     let confirmation = false;
     page.w.confirm = () => { confirmation = true; return true; };
@@ -284,8 +437,48 @@ test('learning-memory imports enforce the 200-user x 40-comment maximum', async 
     assert.deepEqual(store.state, saved);
 
     // The writer's maximum legitimate number of samples remains supported.
-    transfer.data.learningMemory.samples.length = 8000;
+    transfer.data.learningMemory.samples = Array.from({length:40000}, (_, i) =>
+      ({...one, userId:String(Math.floor(i/40)), createdAtMs:one.createdAtMs - i}));
     assert.doesNotThrow(() => page.w.validateTransferData(transfer.data));
+    transfer.data.learningMemory.samples[0].userId = 'extra-user';
+    assert.throws(() => page.w.validateTransferData(transfer.data), /learningMemory/);
+  } finally { page.close(); }
+});
+
+test('transfer preserves inactive selections and memory while the destination controls its own limits', async () => {
+  const store = fixture(), page = await dashboard(store);
+  const now = Date.now();
+  const samples = Array.from({length:201}, (_, i) => ({commentId:'s' + i, userId:'u' + i, message:'sample',
+    createdAtMs:now-i, selectedAt:now}));
+  const data = { entitlement:'paid', learningSelectedSamples:{version:1, samples},
+    mutedUsers:samples.map(c => c.userId), learningMemory:{version:1, samples} };
+  try {
+    const restore = () => page.w.importTransferFile({text: async () =>
+      JSON.stringify({format:'abema-comment-analyzer-transfer', schemaVersion:6, data})});
+    await restore();
+    assert.equal(store.state.entitlement, undefined);
+    assert.equal(page.el('learningUserLimit').textContent, '200');
+    assert.match(page.el('learningSelectedCount').textContent, /200 \/ 200件（保存 201件）/);
+    assert.equal((await page.w.ABEMALearningMemoryStore.read()).samples.length, 201);
+    assert.equal(page.el('learningSelectedList').querySelectorAll('[data-selected-remove]').length, 201);
+    page.w.selectUser('user-a');
+    assert.ok(page.el('detailComments').querySelector('[data-learncomment]').disabled);
+    let backup;
+    page.w.download = (_, text) => { backup = JSON.parse(text); };
+    await page.w.exportTransfer();
+    assert.equal(backup.data.learningSelectedSamples.samples.length, 201);
+    assert.equal(backup.data.learningMemory.samples.length, 201);
+    assert.equal(Object.hasOwn(backup.data,'entitlement'), false);
+    await store.local.set({entitlement:'paid'}); await settle();
+    assert.match(page.el('learningSelectedCount').textContent, /201 \/ 1000/);
+    assert.equal(page.el('learningUserLimit').textContent, '1000');
+    assert.equal(page.el('detailComments').querySelector('[data-learncomment]').disabled, false);
+    data.entitlement = 'free';
+    await restore();
+    assert.equal(store.state.entitlement, 'paid');
+    await store.local.set({entitlement:'free'}); await settle();
+    await page.el('learningSelectedList').querySelector('[data-selected-remove="200"]').onclick();
+    assert.equal(store.state.learningSelectedSamples.samples.length, 200);
   } finally { page.close(); }
 });
 
@@ -428,12 +621,12 @@ test('learning memory survives transfer and old backups; imports remove ineligib
     assert.equal(payload.data.learningMemory.samples.length,1);
     await store.local.set({learningMemory:{version:1,samples:[]}});
     await page.w.importTransferFile({text:async()=>JSON.stringify(payload)});
-    assert.equal(store.state.learningMemory.samples.length,1);
+    assert.equal((await page.w.ABEMALearningMemoryStore.read()).samples.length,1);
     await page.w.importTransferFile({text:async()=>JSON.stringify({format:'abema-comment-analyzer-transfer',schemaVersion:2,data:{userTags:{}}})});
-    assert.equal(store.state.learningMemory.samples.length,1);
+    assert.equal((await page.w.ABEMALearningMemoryStore.read()).samples.length,1);
     payload.data.mutedUsers=[];
     await page.w.importTransferFile({text:async()=>JSON.stringify(payload)});
-    assert.equal(store.state.learningMemory.samples.length,0);
+    assert.equal((await page.w.ABEMALearningMemoryStore.read()).samples.length,0);
   } finally {page.close();}
 });
 
@@ -460,7 +653,7 @@ test('cancel filtered automatic mutes, preserve unrelated users, reject stale re
     assert.deepEqual(store.state.mutedUsers,['other']);
     assert.deepEqual(store.state.learningAutoMutedUsers,[]);
     assert.deepEqual(store.state.moderationSettings.whitelistUsers,['target']);
-    assert.equal(store.state.learningMemory.samples.length,0);
+    assert.equal((await page.w.ABEMALearningMemoryStore.read()).samples.length,0);
     assert.equal(store.state.autoMuteLog.filter(x=>x.revokedAt).length,2);
     assert.match(page.el('revokeMuteStatus').textContent,/1人/);
     const stale=await page.w.ABEMAModerationStore.apply({type:'APPLY_AUTO_MUTE',entries:[{userId:'target',reason:'高頻度投稿'}, {userId:'target',learned:true,reason:'学習型ミュート'}]});
@@ -488,9 +681,8 @@ test('concurrent automatic mute and cancellation never undo the exclusion',async
 });
 
 test('browse earlier days and a fixed JST time without incoming comments moving the range', async()=>{
-  const store=fixture();
   const oldest=Date.parse('2026-09-20T15:30:00Z'), latest=Date.parse('2026-09-28T15:30:00Z');
-  store.state.comments=[{id:'old',userId:'user-a',message:'earlier day',createdAtMs:oldest},{id:'latest',userId:'user-a',message:'latest day',createdAtMs:latest}];
+  const store=fixture(data=>({...data,comments:[{id:'old',userId:'user-a',message:'earlier day',createdAtMs:oldest},{id:'latest',userId:'user-a',message:'latest day',createdAtMs:latest}]}));
   const page=await dashboard(store);
   try {
     assert.equal(page.el('total').textContent,'1');
@@ -581,8 +773,8 @@ test('legacy rules migrate and removing an automatic tag survives capture, reloa
 });
 
 test('tag filters combine with comment-level search and include tags in search export',async()=>{
-  const store=fixture();store.state.autoTagSettings={rules:[{tag:'指定語',keywords:['test A']}]};
-  store.state.comments.push({id:'other',userId:'user-a',message:'unrelated',createdAtMs:Date.now()});
+  const store=fixture(data=>({...data,autoTagSettings:{rules:[{tag:'指定語',keywords:['test A']}]},
+    comments:[...data.comments,{id:'other',userId:'user-a',message:'unrelated',createdAtMs:Date.now()}]}));
   const page=await dashboard(store);
   try {
     page.el('commentTagFilter').value='指定語';page.el('commentTagFilter').onchange();
@@ -690,20 +882,16 @@ test('oversized backup is rejected without even reading its contents', async () 
 });
 
 
-test('backup import rejects more than 100,000 comments before touching existing data', async () => {
+test('backup import keeps every comment: no 100,000 cap, but invalid comments are still rejected first', async () => {
   const store = fixture(), page = await dashboard(store);
   try {
-    const before = clone(store.state);
+    // History is no longer pruned (v0.13.4), so a backup may hold more than 100,000.
     const comment = { userId: 'sample', message: 'stored comment', createdAtMs: Date.now() };
+    assert.doesNotThrow(() => page.w.validateTransferData({ comments: Array(100001).fill(comment) }));
+    const before = clone(store.state);
     const payload = {
-      format: 'abema-comment-analyzer-transfer',
-      schemaVersion: 6,
-      extensionVersion: '0.13.1',
-      data: {
-        comments: Array(100001).fill(comment),
-        mutedUsers: ['should-not-import'],
-        captureEnabled: false
-      }
+      format: 'abema-comment-analyzer-transfer', schemaVersion: 6, extensionVersion: '0.13.1',
+      data: { comments: [...Array(100001).fill(comment), { userId: 'bad', message: 1 }], mutedUsers: ['should-not-import'] }
     };
     let prompted = false;
     page.w.confirm = () => { prompted = true; return true; };
@@ -711,10 +899,7 @@ test('backup import rejects more than 100,000 comments before touching existing 
     assert.equal(prompted, false, 'invalid backup must never request consent for a write');
     assert.match(page.el('transferStatus').textContent, /引継ぎに失敗/);
     assert.deepEqual(store.state, before);
-
-    // Exactly at the 100k item retention limit, the shape itself is valid.
-    payload.data.comments.length = 100000;
-    assert.doesNotThrow(() => page.w.validateTransferData(payload.data));
+    assert.equal((await store.env.comments()).length, 2);
   } finally { page.close(); }
 });
 
@@ -726,8 +911,7 @@ test('transfer rechecks destination schema after confirmation and preserves newe
   try {
     page.w.confirm = () => {
       // Simulate a newer extension page upgrading the destination during import.
-      store.state.storageSchemaVersion = 7;
-      store.state.comments = [{ userId: 'newer', message: 'keep me', createdAtMs: Date.now() }];
+      store.state.storageSchemaVersion = 8;
       before = clone(store.state);
       return true;
     };
@@ -737,6 +921,7 @@ test('transfer rechecks destination schema after confirmation and preserves newe
     }) });
     assert.match(page.el('transferStatus').textContent, /新しい保存形式.*上書きできません/);
     assert.deepEqual(store.state, before);
+    assert.deepEqual((await store.env.comments()).map(c => c.id), ['a', 'b']);
     assert.equal(page.el('transferFile').value, '');
   } finally { page.close(); }
 });
@@ -847,5 +1032,101 @@ test('backup imports notify automatic sessions of explicit and absent recording 
       assert.equal(store.state.lastTransferCapturePreference.enabled, data.captureEnabled ?? null);
       assert.equal(store.state.lastTransferCapturePreference.importedAt, store.state.lastTransferImportAt);
     }
+  } finally { page.close(); }
+});
+
+test('after a save the dashboard reads only the new records; restore or clear reloads everything', async () => {
+  const store = fixture(), page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    let fullReads = 0, sinceReads = 0;
+    // Full reads go through getRange (windows only, #34); getAll is never used here.
+    const getAll = w.ABEMACommentStore.getAll, getRange = w.ABEMACommentStore.getRange, getSince = w.ABEMACommentStore.getSince;
+    w.ABEMACommentStore.getAll = () => { throw new Error('the dashboard must not read the whole history'); };
+    w.ABEMACommentStore.getRange = (...args) => { fullReads++; return getRange(...args); };
+    w.ABEMACommentStore.getSince = (...args) => { sinceReads++; return getSince(...args); };
+    // A capture in the service worker: append + an 'append' revision.
+    await w.ABEMACommentStore.append([{ id: 'c', userId: 'user-c', message: 'new arrival', createdAtMs: Date.now() }]);
+    await new Promise(resolve => setTimeout(resolve, 2100)); await settle();
+    assert.equal(el('total').textContent, '3');
+    assert.equal(fullReads, 0);
+    assert.ok(sinceReads >= 1);
+    // A same-key re-save replaces the dashboard's copy instead of duplicating it.
+    await w.ABEMACommentStore.append([{ id: 'c', userId: 'user-c', message: 'edited arrival', createdAtMs: Date.now() }]);
+    await new Promise(resolve => setTimeout(resolve, 2100)); await settle();
+    assert.equal(el('total').textContent, '3');
+    // Clearing the history is a reset: reloaded at once, without waiting for the timer.
+    await store.local.set({ comments: [] }); await settle();
+    assert.equal(el('total').textContent, '0');
+    assert.equal(fullReads, 1, 'one merged window: the last 30 days');
+    w.ABEMACommentStore.getAll = getAll;
+  } finally { page.close(); }
+});
+
+test('the dashboard loads only the shown 30-day windows and reloads when the anchor moves', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, comments: [
+    { id: 'ancient', userId: 'user-a', message: '60日前', createdAtMs: now - 60 * day },
+    { id: 'recent', userId: 'user-b', message: '最近', createdAtMs: now - 1000 }
+  ] }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    // Record what each reload reads; the dashboard must never read the whole history.
+    let read = [];
+    const getRange = w.ABEMACommentStore.getRange, getAll = w.ABEMACommentStore.getAll;
+    w.ABEMACommentStore.getRange = async (...args) => { const out = await getRange(...args); read.push(...out.map(c => c.id)); return out; };
+    w.ABEMACommentStore.getAll = () => { throw new Error('the dashboard must not read the whole history'); };
+    await el('showAllHistory').onclick(); await settle();
+    assert.deepEqual(read, ['recent'], 'history older than the windows is not read');
+    // The summary still describes the whole stored history.
+    assert.match(el('availableSpan').textContent, /\/ 2件 \//);
+    // Browsing an earlier anchor reads that window (and keeps the last 30 days).
+    read = [];
+    el('historyAnchor').value = new Date(now - 60 * day + 9 * 3600000 + 60000).toISOString().slice(0, 16);
+    await el('applyWindow').onclick(); await settle();
+    assert.deepEqual(read.sort(), ['ancient', 'recent']);
+    assert.equal(el('total').textContent, '1');
+    assert.match(el('detailComments').textContent + el('usersBody').textContent, /user-a/);
+    // A transfer export still contains every comment, in time order, read in pages.
+    w.ABEMACommentStore.getAll = getAll;
+    let exported;
+    w.download = (_name, text) => { exported = JSON.parse(text); };
+    await w.exportTransfer();
+    assert.deepEqual(exported.data.comments.map(c => c.id), ['ancient', 'recent']);
+    assert.match(el('transferStatus').textContent, /コメント 2件/);
+  } finally { page.close(); }
+});
+
+test('the stored-count summary settles after the last save, without another save', async () => {
+  const store = fixture(data => ({ ...data, comments: [] }));
+  const page = await dashboard(store, { boundsRefreshMs: 300 });
+  try {
+    const { w, el } = page;
+    assert.equal(el('availableSpan').textContent, '保存データなし');
+    await new Promise(resolve => setTimeout(resolve, 350));
+    // One save just after the summary was counted, then nothing else.
+    await w.ABEMACommentStore.append([{ id: 'only', userId: 'user-a', message: '1件', createdAtMs: Date.now() }]);
+    await new Promise(resolve => setTimeout(resolve, 2500)); await settle();
+    assert.match(el('availableSpan').textContent, /\/ 1件 \//);
+    assert.equal(el('total').textContent, '1');
+  } finally { page.close(); }
+});
+
+test('re-saving the newest comment with an earlier time reloads the window it moved to', async () => {
+  const day = 86400000, now = Date.now(), earlier = now - 120 * day;
+  const store = fixture(data => ({ ...data, comments: [
+    { id: 'earlier', userId: 'user-a', message: '120日前', createdAtMs: earlier },
+    { id: 'new', userId: 'user-b', message: '最新', createdAtMs: now }
+  ] }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    assert.equal(el('total').textContent, '1');
+    await w.ABEMACommentStore.append([{ id: 'new', userId: 'user-b', message: '修正', createdAtMs: earlier + 1000 }]);
+    await new Promise(resolve => setTimeout(resolve, 2500)); await settle();
+    // The newest comment is now 120 days ago; the latest 60 minutes before it hold both.
+    assert.equal(el('total').textContent, '2');
+    assert.match(el('availableSpan').textContent, /\/ 2件 \//);
   } finally { page.close(); }
 });

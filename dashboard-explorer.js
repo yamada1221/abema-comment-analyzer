@@ -91,7 +91,7 @@
       const next = { enabled: el('autoTagsEnabled').checked, rules: tools.parseRules(el('autoTagRules').value) };
       await navigator.locks.request('abema-comment-analyzer-user-tags', async () => {
         const data = await chrome.storage.local.get('storageSchemaVersion');
-        if (Number(data.storageSchemaVersion) > 6) throw new Error('新しい保存形式です。拡張機能を更新してください。');
+        if (Number(data.storageSchemaVersion) > ABEMACommentStore.STORAGE_SCHEMA_VERSION) throw new Error('新しい保存形式です。拡張機能を更新してください。');
         await chrome.storage.local.set({ autoTagSettings: next });
       });
       await ABEMAAutoUserTags.refresh();

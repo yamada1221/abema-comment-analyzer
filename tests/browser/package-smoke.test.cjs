@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { chromium } = require('playwright');
-const { waitForStorage } = require('./helpers.cjs');
+const { waitForStorage, readStorage, writeStorage } = require('./helpers.cjs');
 
 // This test loads the extracted, allowlisted review ZIP rather than repository
 // sources. CI builds and extracts it locally; nothing gets uploaded/published.
@@ -60,21 +60,21 @@ test('review ZIP installs as a real extension with opt-in and linked guidance',
       assert.match(await popup.locator('#network').innerText(), /記録OFF中/);
 
       // Deletion is explicitly two-step and never removes tags, mutes or settings.
-      await worker.evaluate(() => chrome.storage.local.set({
+      await writeStorage(worker, {
         comments: [{ id: 'retained-before-confirm', userId: 'sample', message: '履歴',
           createdAtMs: Date.now() }],
         lastCommentAt: Date.now(), userTags: { sample: ['残す'] },
         mutedUsers: ['muted'], autoProgramSettings: { enabled: false }
-      }));
+      });
       await popup.waitForFunction(() => document.querySelector('#count').textContent === '1');
       await popup.locator('#clear').click();
       assert.equal(await popup.locator('#clearConfirm').isVisible(), true);
       assert.match(await popup.locator('#clearConfirm').innerText(), /取り消せません/);
-      let before = await worker.evaluate(() => chrome.storage.local.get('comments'));
+      let before = await readStorage(worker, 'comments');
       assert.equal(before.comments.length, 1, 'opening confirmation must not delete history');
       await popup.locator('#cancelClear').click();
       assert.equal(await popup.locator('#clearConfirm').isVisible(), false);
-      before = await worker.evaluate(() => chrome.storage.local.get('comments'));
+      before = await readStorage(worker, 'comments');
       assert.equal(before.comments.length, 1, 'cancel must retain saved history');
       await popup.locator('#clear').click();
       await popup.locator('#confirmClear').click();

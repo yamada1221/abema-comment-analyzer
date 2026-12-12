@@ -1,6 +1,6 @@
 const test=require('node:test'),assert=require('node:assert/strict'),path=require('node:path'),fs=require('node:fs/promises');
 const {chromium}=require('playwright');
-const {waitForStorage}=require('./helpers.cjs');
+const {waitForStorage,readStorage,writeStorage}=require('./helpers.cjs');
 const root=path.resolve(__dirname,'../..');
 async function extension() {
   const context=await chromium.launchPersistentContext('',{
@@ -20,11 +20,11 @@ test('comment search, automatic user tags, replay and narrow layouts work as an 
   const {context,worker,id}=await extension();
   try {
     const now=Date.now()-30000;
-    await worker.evaluate(({now})=>chrome.storage.local.set({captureEnabled:false,userTags:{a:['識別用']},comments:[
+    await writeStorage(worker,{captureEnabled:false,userTags:{a:['識別用']},comments:[
       {id:'a',userId:'a',message:'地震 XX <script>test</script>',createdAtMs:now,pageTitle:'検証番組'},
       {id:'b',userId:'a',message:'通常コメント',createdAtMs:now+10000,pageTitle:'検証番組'},
       {id:'c',userId:'b'.repeat(120),message:'地震 ｘｘ？',createdAtMs:now+20000,pageTitle:'長い番組名'.repeat(20)}
-    ]}),{now});
+    ]});
     const page=await context.newPage(),errors=[];page.on('pageerror',error=>errors.push(error.message));
     await page.goto(`chrome-extension://${id}/dashboard.html`);
     await page.waitForFunction(()=>document.getElementById('total').textContent==='3');
@@ -72,13 +72,11 @@ test('comment search, automatic user tags, replay and narrow layouts work as an 
     assert.deepEqual(errors,[]);
     await page.close();
     // New captured comments must tag users even with every dashboard closed.
-    await worker.evaluate(async()=>{
-      const {comments}=await chrome.storage.local.get('comments');
-      await chrome.storage.local.set({comments:[...comments,
-        {id:'after-close',userId:'new-user',message:'津波',createdAtMs:Date.now()},
-        {id:'removed-tag',userId:'a',message:'地震',createdAtMs:Date.now()}]});
-    });
-    const saved=await waitForStorage(worker,'userTags',s=>s.userTags?.['new-user']?.includes('災害情報'));
+    await worker.evaluate(()=>ABEMACommentStore.append([
+      {id:'after-close',userId:'new-user',message:'津波',createdAtMs:Date.now()},
+      {id:'removed-tag',userId:'a',message:'地震',createdAtMs:Date.now()}]));
+    // Tagging of captured comments is coalesced (30 s after the last save, #27).
+    const saved=await waitForStorage(worker,'userTags',s=>s.userTags?.['new-user']?.includes('災害情報'),45000);
     assert.deepEqual(saved.userTags.a,['識別用']);
 
   }finally{await context.close();}
@@ -99,7 +97,7 @@ test('background capture protects tabs, saves received comments and supports rev
       payload:{id:'pre-consent',userId:'early-user',message:'同意前',createdAtMs:Date.now(),timestampReliable:true}
     },'*'));
     await beforeConsent.waitForTimeout(250);
-    const pre=await worker.evaluate(()=>chrome.storage.local.get(['comments','captureEnabled']));
+    const pre=await readStorage(worker,['comments','captureEnabled']);
     assert.equal(pre.captureEnabled,false);
     assert.equal((pre.comments||[]).length,0);
     await beforeConsent.close();

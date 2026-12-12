@@ -1,9 +1,12 @@
 const $ = (id) => document.getElementById(id);
 let changingCapture = false;
 async function render(){
-  const d=await chrome.storage.local.get(['comments','captureEnabled','lastCommentAt','backgroundCaptureStatus']);
-  const now=Date.now(); const comments=(d.comments||[]).filter(c=>now-(c.observedAt||c.createdAtMs)<=30*24*3600000);
-  $('count').textContent=comments.length; $('users').textContent=new Set(comments.map(c=>c.userId)).size;
+  const [d,stats]=await Promise.all([
+    chrome.storage.local.get(['captureEnabled','lastCommentAt','backgroundCaptureStatus']),
+    ABEMACommentStore.stats().catch(()=>null)
+  ]);
+  // Counted in IndexedDB (count + distinct user keys) without loading the history.
+  $('count').textContent=stats?stats.count.toLocaleString('ja-JP'):'-'; $('users').textContent=stats?stats.users.toLocaleString('ja-JP'):'-';
   const b=d.backgroundCaptureStatus;
   $('backgroundStatus').textContent=b?(b.enabled?`バックグラウンド接続 ${b.connected}/${b.tabs}タブ / 保存待ち ${b.pending}件`:'コメント記録は停止中です。'):'バックグラウンド確認待ち';
   const enabled=d.captureEnabled===true; $('toggle').textContent=enabled?'記録を停止':'記録を開始'; $('toggle').disabled=changingCapture;
@@ -40,7 +43,8 @@ $('confirmClear').onclick=async()=>{
   $('clear').disabled=true;
   $('clearStatus').textContent='コメント履歴を削除しています…';
   try{
-    await navigator.locks.request('abema-comment-history',()=>chrome.storage.local.set({comments:[],lastCommentAt:null}));
+    await ABEMACommentStore.ready();
+    await navigator.locks.request(ABEMACommentStore.HISTORY_LOCK,()=>ABEMACommentStore.clear({extra:{lastCommentAt:null}}));
     $('clearConfirm').hidden=true;
     $('clearStatus').textContent='コメント履歴を削除しました。タグ・ミュート・学習用データ・設定は保持されています。';
     await render();
@@ -92,6 +96,6 @@ async function renderNetwork() {
 renderNetwork();
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local') return;
-  if (changes.comments || changes.captureEnabled || changes.backgroundCaptureStatus) render();
+  if (changes[ABEMACommentStore.REVISION_KEY] || changes.captureEnabled || changes.backgroundCaptureStatus) render();
   if (changes.networkCaptureStatus || changes.captureEnabled) renderNetwork();
 });
