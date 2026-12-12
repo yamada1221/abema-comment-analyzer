@@ -55,7 +55,8 @@ async function dashboard(store, options = {}) {
   const w = dom.window;
   w.chrome = {
     storage: { local: store.local, onChanged: { addListener: listener => store.listeners.push(listener) } },
-    runtime: { getManifest: () => ({ version: '0.11.0' }), sendMessage: message => w.ABEMAModerationStore.apply(message) }
+    runtime: { getManifest: () => ({ version: '0.11.0' }), sendMessage: message => message.type === 'PREVIEW_LEARNING_CANDIDATES'
+      ? w.ABEMALearningPreview.preview(message.moderation, { force: message.force === true }) : w.ABEMAModerationStore.apply(message) }
   };
   Object.defineProperty(w.navigator, 'locks', { value: { request: store.lock } });
   w.HTMLCanvasElement.prototype.getContext = () => ({ clearRect() {}, fillRect() {}, fillText() {} });
@@ -63,7 +64,7 @@ async function dashboard(store, options = {}) {
   w.confirm = () => true;
   if (options.boundsRefreshMs) w.ABEMA_STORE_BOUNDS_REFRESH_MS = options.boundsRefreshMs;
   store.env.install(w);
-  for (const file of ['user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'comment-tools.js', 'auto-user-tags.js', 'tag-merge.js', 'dashboard-explorer.js', 'csv-export.js', 'dashboard.js']) w.eval(fs.readFileSync(path.join(root, file), 'utf8'));
+  for (const file of ['user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'comment-tools.js', 'auto-user-tags.js', 'tag-merge.js', 'learning-preview.js', 'dashboard-explorer.js', 'csv-export.js', 'dashboard.js']) w.eval(fs.readFileSync(path.join(root, file), 'utf8'));
   await w.ABEMADashboardReady;
   await settle();
   assert.equal(w.document.getElementById('versionInfo').textContent, 'v0.11.0 / 保存形式 7');
@@ -1063,7 +1064,7 @@ test('after a save the dashboard reads only the new records; restore or clear re
   } finally { page.close(); }
 });
 
-test('the dashboard loads only the shown 30-day windows and reloads when the anchor moves', async () => {
+test('the dashboard reads only the period it shows and reloads when the anchor or window moves', async () => {
   const day = 86400000, now = Date.now();
   const store = fixture(data => ({ ...data, comments: [
     { id: 'ancient', userId: 'user-a', message: '60日前', createdAtMs: now - 60 * day },
@@ -1081,11 +1082,12 @@ test('the dashboard loads only the shown 30-day windows and reloads when the anc
     assert.deepEqual(read, ['recent'], 'history older than the windows is not read');
     // The summary still describes the whole stored history.
     assert.match(el('availableSpan').textContent, /\/ 2件 \//);
-    // Browsing an earlier anchor reads that window (and keeps the last 30 days).
+    // Browsing an earlier anchor reads only that period (learned-mute candidates come
+    // from the service worker, so the last 30 days are not read as well).
     read = [];
     el('historyAnchor').value = new Date(now - 60 * day + 9 * 3600000 + 60000).toISOString().slice(0, 16);
     await el('applyWindow').onclick(); await settle();
-    assert.deepEqual(read.sort(), ['ancient', 'recent']);
+    assert.deepEqual(read, ['ancient']);
     assert.equal(el('total').textContent, '1');
     assert.match(el('detailComments').textContent + el('usersBody').textContent, /user-a/);
     // A transfer export still contains every comment, in time order, read in pages.
@@ -1128,5 +1130,29 @@ test('re-saving the newest comment with an earlier time reloads the window it mo
     // The newest comment is now 120 days ago; the latest 60 minutes before it hold both.
     assert.equal(el('total').textContent, '2');
     assert.match(el('availableSpan').textContent, /\/ 2件 \//);
+  } finally { page.close(); }
+});
+
+test('a one-hour view reads one hour; widening the window reads more', async () => {
+  const now = Date.now();
+  const comments = [
+    { id: 'hours-ago', userId: 'user-a', message: '3時間前', createdAtMs: now - 3 * 3600000 },
+    { id: 'recent', userId: 'user-b', message: '最近', createdAtMs: now - 1000 }
+  ];
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    assert.equal(el('total').textContent, '1');
+    let read = [];
+    const getRange = w.ABEMACommentStore.getRange;
+    w.ABEMACommentStore.getRange = async (...args) => { const out = await getRange(...args); read.push(...out.map(c => c.id)); return out; };
+    // A restore reloads the period on screen: one hour, so one comment is read.
+    await store.local.set({ comments }); await settle(); await settle();
+    assert.deepEqual(read, ['recent']);
+    read = [];
+    await el('showAllHistory').onclick(); await settle();
+    assert.deepEqual(read.sort(), ['hours-ago', 'recent']);
+    assert.equal(el('total').textContent, '2');
   } finally { page.close(); }
 });

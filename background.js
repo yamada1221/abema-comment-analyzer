@@ -1,4 +1,4 @@
-importScripts('comment-store.js', 'user-tags.js', 'comment-tools.js', 'auto-user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'background-capture.js');
+importScripts('comment-store.js', 'user-tags.js', 'comment-tools.js', 'auto-user-tags.js', 'learning-model.js', 'learning-preview.js', 'moderation-store.js', 'auto-program-schedules.js', 'background-capture.js');
 ABEMACommentStore.ready().catch(error => console.warn('[ABEMA] Comment store migration failed:', error));
 ABEMAAutoUserTags.start().catch(error => console.warn('[ABEMA] Auto tags startup failed:', error));
 const SOURCE = 'abema-comment-analyzer';
@@ -521,6 +521,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       .catch(error => sendResponse({ ok: false, error: String(error.message || error) }));
     return true;
   }
+  // The dashboard asks for learned-mute candidates; no mute is applied here (#34).
+  if (message.type === 'PREVIEW_LEARNING_CANDIDATES') {
+    ABEMALearningPreview.preview(message.moderation, { force: message.force === true }).then(sendResponse)
+      .catch(error => sendResponse({ ok: false, error: String(error.message || error) }));
+    return true;
+  }
   if (message.type === 'RUN_LEARNING_ANALYSIS') {
     runLearningAnalysis(message.moderation, String(message.pageTitle || '')).then(sendResponse)
       .catch(error => sendResponse({ ok: false, error: String(error.message || error) }));
@@ -604,6 +610,11 @@ let learningAnalysisRun = null, learningAnalysisAt = 0, learningAnalysisLast = n
 let limitVersion = 0, runningLimitVersion = 0;
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes.entitlement) { limitVersion++; learningAnalysisLast = null; }
+});
+// Candidates shown on the dashboard must follow mutes, exclusions, examples and limits.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && ['mutedUsers', 'learningAutoMutedUsers', 'learningMemory', 'learningSelectedSamples',
+    'entitlement', 'moderationSettings', 'lastTransferImportAt'].some(key => changes[key])) globalThis.ABEMALearningPreview?.invalidate();
 });
 const LEARNING_ANALYSIS_MIN_INTERVAL_MS = 10000;
 function runLearningAnalysis(moderation, pageTitle) {

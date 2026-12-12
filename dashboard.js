@@ -132,20 +132,30 @@ async function changeSelectedLearningComment(commentKey, remove = false) {
   }
 }
 
+// Candidates come from the service worker, which analyses the last 30 days itself, so
+// the dashboard only reads the period it shows (#34). No mute is applied by asking.
+let learningRequest=null;
 function renderLearningCandidates(settings,force=false) {
   const box=$('learningCandidates'),status=$('learningStatus'),cfg={...DEFAULT_MODERATION,...(settings||{})};
   if(!cfg.learningEnabled){learningResult=null;box.innerHTML='';status.textContent='学習型ミュートは無効です。指定したコメントは保存されています。';return;}
-  if(!globalThis.ABEMACommentLearning){box.innerHTML='';status.textContent='学習モデルを読み込めませんでした。';return;}
-  const now=Date.now();
-  if(force||!learningResult||now-learningLastRun>=10000){
-    learningResult=ABEMACommentLearning.analyze(analysisWindowComments(),mutedUsers,cfg.whitelistUsers||[],
-      {...cfg,entitlement,learningMemory,learningSelectedSamples,learningTrainingExcludedUsers:learningAutoMutedUsers});
+  // learningLastRun is reset to 0 when mutes, examples or the learning memory change.
+  const now=Date.now(),forced=force||learningLastRun===0;
+  if((forced||!learningResult||now-learningLastRun>=10000)&&!learningRequest){
     learningLastRun=now;
+    learningRequest=Promise.resolve().then(()=>chrome.runtime.sendMessage({source:'abema-comment-analyzer',type:'PREVIEW_LEARNING_CANDIDATES',moderation:cfg,force:forced}))
+      .then(r=>{learningResult=r?.ok?r:{ready:false,reason:`学習型ミュートの分析に失敗しました: ${r?.error||'応答がありません'}`};},
+        e=>{learningResult={ready:false,reason:`学習型ミュートの分析に失敗しました: ${e.message||e}`};})
+      .finally(()=>{learningRequest=null;drawLearningCandidates(cfg);});
   }
+  if(!learningResult){box.innerHTML='';status.textContent='学習型ミュートの候補を分析しています…';return;}
+  drawLearningCandidates(cfg);
+}
+function drawLearningCandidates(cfg) {
+  const box=$('learningCandidates'),status=$('learningStatus');
   if(!learningResult.ready){box.innerHTML='';status.textContent=learningResult.reason||'学習データが不足しています。';return;}
   const auto=cfg.learningAutoMute?` / 自動ミュート ${Math.round(Number(cfg.learningAutoMuteThreshold||0.40)*100)}%以上`:' / 候補表示のみ';
   const source=learningResult.mode==='selected-comments'?`指定したコメント ${learningResult.selectedSamples}件`:`学習元 ${learningResult.trainingUsers}人`;
-  status.textContent=`${source} / 比較対象 ${learningResult.normalUsers||0}人 / 候補 ${learningResult.candidates.length}人${auto}`;
+  status.textContent=`${source} / 比較対象 ${learningResult.normalUsers||0}人 / 候補 ${learningResult.candidateCount??learningResult.candidates.length}人${auto}`;
   box.innerHTML=learningResult.candidates.length?learningResult.candidates.slice(0,50).map(x=>`<div class="learning-candidate">
     <b>${escapeHtml(x.userId)}</b> — 類似度 <b>${(x.score*100).toFixed(1)}%</b> / ${x.commentCount}件
     <button type="button" data-learnmute="${escapeHtml(x.userId)}">ミュート</button>
@@ -356,13 +366,11 @@ let storedCommentsQueue=Promise.resolve();
 let storeBounds={count:0,oldest:0,newest:0},storeBoundsAt=0,storeBoundsStale=false,storeBoundsTimer=null,loadedRanges=[];
 // Tests may shorten the 15 s summary refresh before the dashboard loads.
 const STORE_BOUNDS_REFRESH_MS=Number(globalThis.ABEMA_STORE_BOUNDS_REFRESH_MS)||15000;
+// Only the period on screen: windowMinutes before the anchor (the newest comment, or
+// a fixed time). Learned-mute candidates are computed by the service worker.
 function desiredCommentRanges(){
-  const now=Date.now(),span=MAX_WINDOW_MINUTES*60000;
-  const base=fixedHistoryAnchor ?? (storeBounds.newest||now);
-  const ranges=[{from:base-span,to:fixedHistoryAnchor===null?Infinity:base},
-    {from:now-ABEMACommentStore.ANALYSIS_DAYS*86400000,to:Infinity}].sort((a,b)=>a.from-b.from);
-  // Merge overlapping windows so each record is read once.
-  return ranges.reduce((out,r)=>{const last=out[out.length-1];if(last&&r.from<=last.to){last.to=Math.max(last.to,r.to);}else out.push({...r});return out;},[]);
+  const base=fixedHistoryAnchor ?? (storeBounds.newest||Date.now());
+  return [{from:base-windowMinutes*60000,to:fixedHistoryAnchor===null?Infinity:base}];
 }
 function inCommentRanges(time,ranges){return ranges.some(r=>time>=r.from&&time<=r.to);}
 function rangesCover(outer,inner){return inner.every(r=>outer.some(l=>r.from>=l.from&&r.to<=l.to));}
@@ -405,16 +413,19 @@ function refreshStoredComments(){
         }
         storedCommentsSeq=lastSeq;
         if(added.length)storeBoundsStale=true;
-        if(!storeBoundsStale)return;
-        if(newestMayHaveMoved||Date.now()-storeBoundsAt>=STORE_BOUNDS_REFRESH_MS){
-          const found=await ABEMACommentStore.bounds();
-          if(version!==commentsResetVersion)continue;
-          storeBounds=found;storeBoundsAt=Date.now();storeBoundsStale=false;
-        }else scheduleStoreBoundsRefresh();
+        let boundsChanged=false;
+        if(storeBoundsStale){
+          if(newestMayHaveMoved||Date.now()-storeBoundsAt>=STORE_BOUNDS_REFRESH_MS){
+            const found=await ABEMACommentStore.bounds();
+            if(version!==commentsResetVersion)continue;
+            storeBounds=found;storeBoundsAt=Date.now();storeBoundsStale=false;boundsChanged=true;
+          }else scheduleStoreBoundsRefresh();
+        }
         const ranges=desiredCommentRanges();
-        // The windows now needed reach outside what was read (e.g. the newest comment
-        // moved back): read them again.
+        // The period now needed reaches outside what was read (a longer window, or the
+        // newest comment moved back): read it again.
         if(!rangesCover(loadedRanges,ranges)){commentsResetVersion++;continue;}
+        if(!added.length&&!boundsChanged&&ranges.every((r,i)=>loadedRanges[i]&&r.from===loadedRanges[i].from&&r.to===loadedRanges[i].to))return;
         // The latest-anchored window moves forward with new comments; drop what left it.
         for(const [key,c] of storedCommentIndex)if(!inCommentRanges(ABEMACommentStore.timeOf(c),ranges))storedCommentIndex.delete(key);
         loadedRanges=ranges;
@@ -428,12 +439,7 @@ function refreshStoredComments(){
 }
 // A different anchor needs a different window: reload it, then redraw.
 async function reloadCommentRange(){commentsResetVersion++;await refreshStoredComments();applyFilter();}
-// Automatic analysis uses the last 30 days (newest 100,000), like the service worker.
-function analysisWindowComments(){
-  const since=Date.now()-ABEMACommentStore.ANALYSIS_DAYS*86400000;
-  return storedComments.filter(c=>ABEMACommentStore.timeOf(c)>=since).slice(-ABEMACommentStore.ANALYSIS_LIMIT);
-}
-async function load(renderForms=true){await refreshStoredComments();const d=await chrome.storage.local.get(['mutedUsers','learningAutoMutedUsers','analysisWindowMinutes','historyLoadProgress','commentPanelOpenStatus','moderationSettings','autoMuteLog','autoProgramSettings','autoProgramStatus','userTags','learningMemory','learningSelectedSamples','entitlement','autoTagSettings','backgroundCaptureStatus']);autoTagSettings=d.autoTagSettings;renderBackgroundCapture(d.backgroundCaptureStatus);entitlement=d.entitlement;learningMemory=d.learningMemory;learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(d.learningSelectedSamples);userTags=ABEMAUserTags.normalizeMap(d.userTags);mutedUsers=(d.mutedUsers||[]).map(String);learningAutoMutedUsers=(d.learningAutoMutedUsers||[]).map(String);windowMinutes=Math.min(MAX_WINDOW_MINUTES,Math.max(1,Number(d.analysisWindowMinutes)||60));syncControlsFromMinutes(windowMinutes);renderHistoryStatus(d.historyLoadProgress);renderCommentPanelOpenStatus(d.commentPanelOpenStatus);if(renderForms){renderModerationSettings(d.moderationSettings);renderAutoProgramSettings(d.autoProgramSettings);}renderAutoProgramStatus(d.autoProgramStatus);renderAutoMuteLog(d.autoMuteLog);renderSelectedLearningSamples();renderLearningCandidates(d.moderationSettings);applyFilter();}
+async function load(renderForms=true){const d=await chrome.storage.local.get(['mutedUsers','learningAutoMutedUsers','analysisWindowMinutes','historyLoadProgress','commentPanelOpenStatus','moderationSettings','autoMuteLog','autoProgramSettings','autoProgramStatus','userTags','learningMemory','learningSelectedSamples','entitlement','autoTagSettings','backgroundCaptureStatus']);autoTagSettings=d.autoTagSettings;renderBackgroundCapture(d.backgroundCaptureStatus);entitlement=d.entitlement;learningMemory=d.learningMemory;learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(d.learningSelectedSamples);userTags=ABEMAUserTags.normalizeMap(d.userTags);mutedUsers=(d.mutedUsers||[]).map(String);learningAutoMutedUsers=(d.learningAutoMutedUsers||[]).map(String);windowMinutes=Math.min(MAX_WINDOW_MINUTES,Math.max(1,Number(d.analysisWindowMinutes)||60));syncControlsFromMinutes(windowMinutes);await refreshStoredComments();renderHistoryStatus(d.historyLoadProgress);renderCommentPanelOpenStatus(d.commentPanelOpenStatus);if(renderForms){renderModerationSettings(d.moderationSettings);renderAutoProgramSettings(d.autoProgramSettings);}renderAutoProgramStatus(d.autoProgramStatus);renderAutoMuteLog(d.autoMuteLog);renderSelectedLearningSamples();renderLearningCandidates(d.moderationSettings);applyFilter();}
 function applyFilter(){const anchor=analysisAnchor(),span=windowMinutes*60000;comments=storedComments.filter(c=>{const t=commentTime(c);return t&&anchor-t>=0&&anchor-t<=span;});render();}
 function groups(){const m=new Map();for(const c of comments){const u=String(c.userId||'unknown');if(!m.has(u))m.set(u,[]);m.get(u).push(c);}return[...m].map(([userId,list])=>({userId,list,count:list.length})).sort((a,b)=>b.count-a.count);}
 function avgGap(list){if(list.length<2)return'-';const t=list.map(commentTime).sort((a,b)=>a-b);let s=0;for(let i=1;i<t.length;i++)s+=t[i]-t[i-1];const sec=s/(t.length-1)/1000;return sec<60?`${sec.toFixed(1)}秒`:`${(sec/60).toFixed(1)}分`;}

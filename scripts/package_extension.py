@@ -35,6 +35,7 @@ PACKAGE_FILES = frozenset({
     "dashboard.js",
     "guide.html",
     "learning-model.js",
+    "learning-preview.js",
     "moderation-store.js",
     "network-bridge.js",
     "page-bridge.js",
