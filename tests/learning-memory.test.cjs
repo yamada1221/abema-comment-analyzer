@@ -70,13 +70,13 @@ test('background persists memory across history removal and prunes after unmute'
   const source=fs.readFileSync(require('node:path').join(__dirname,'../background.js'),'utf8');
   vm.runInContext(source.slice(source.indexOf('// A single writer')),ctx);
   await vm.runInContext('learningMemoryQueue',ctx);
-  assert.equal(state.learningMemory.samples.length,5);
+  assert.equal((await ctx.ABEMALearningMemoryStore.read()).samples.length,5);
   // Deleting the history ("reset") rebuilds at once, and the memory keeps its samples.
   await env.local.set({comments:[]});
   await vm.runInContext('learningMemoryQueue',ctx);
-  assert.equal(state.learningMemory.samples.length,5);
+  assert.equal((await ctx.ABEMALearningMemoryStore.read()).samples.length,5);
   await raw.set({mutedUsers:[]});
   await vm.runInContext('learningMemoryQueue',ctx);
-  assert.equal(state.learningMemory.samples.length,0);
+  assert.equal((await ctx.ABEMALearningMemoryStore.read()).samples.length,0);
 });
 

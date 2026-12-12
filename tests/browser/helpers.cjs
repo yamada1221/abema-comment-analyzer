@@ -7,8 +7,9 @@ const { setTimeout: delay } = require('node:timers/promises');
 function readStorage(page, keys) {
   return page.evaluate(async keys => {
     const list = [].concat(keys);
-    const data = await chrome.storage.local.get(list.filter(key => key !== 'comments'));
+    const data = await chrome.storage.local.get(list.filter(key => key !== 'comments' && key !== 'learningMemory'));
     if (list.includes('comments')) data.comments = await ABEMACommentStore.getAll();
+    if (list.includes('learningMemory')) data.learningMemory = await ABEMALearningMemoryStore.read();
     return data;
   }, keys);
 }

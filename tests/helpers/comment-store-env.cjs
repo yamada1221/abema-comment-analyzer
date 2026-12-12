@@ -13,6 +13,7 @@ const vm = require('node:vm');
 const { IDBFactory, IDBKeyRange } = require('fake-indexeddb');
 
 const STORE_SOURCE = fs.readFileSync(path.join(__dirname, '../../comment-store.js'), 'utf8');
+const MEMORY_SOURCE = fs.readFileSync(path.join(__dirname, '../../learning-memory-store.js'), 'utf8');
 const REVISION_KEY = 'commentStoreRevision';
 const pendingAll = new Set();
 
@@ -79,8 +80,10 @@ function commentStoreEnv({ state, local, legacy = false }) {
   function install(target) {
     target.indexedDB = idb;
     target.IDBKeyRange = IDBKeyRange;
-    if (typeof target.eval === 'function' && target.document) target.eval(STORE_SOURCE);
-    else vm.runInContext(STORE_SOURCE, target);
+    for (const source of [STORE_SOURCE, MEMORY_SOURCE]) {
+      if (typeof target.eval === 'function' && target.document) target.eval(source);
+      else vm.runInContext(source, target);
+    }
     return target.ABEMACommentStore;
   }
 
