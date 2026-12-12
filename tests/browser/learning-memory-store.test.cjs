@@ -27,6 +27,12 @@ test('a 1000-user learning model is migrated and its next worker update broadcas
     assert.equal(migrated.hasLegacy, false);
     const observer = await context.newPage();
     await observer.goto(`chrome-extension://${new URL(worker.url()).host}/guide.html`);
+    // The history is empty, so the preview can learn only from the migrated IDB model.
+    const preview = () => observer.evaluate(() => chrome.runtime.sendMessage({
+      source: 'abema-comment-analyzer',
+      type: 'PREVIEW_LEARNING_CANDIDATES', moderation: {learningEnabled: true}
+    }));
+    assert.equal((await preview()).trainingUsers, 1000);
     await observer.evaluate(() => {
       globalThis.modelChange = new Promise(resolve => chrome.storage.onChanged.addListener((changes, area) => {
         if (area === 'local' && changes.learningMemoryRevision) resolve(changes);
@@ -43,5 +49,6 @@ test('a 1000-user learning model is migrated and its next worker update broadcas
     assert.ok(Buffer.byteLength(JSON.stringify(changed)) < 128);
     assert.equal(changed.learningMemoryRevision.newValue, changed.learningMemoryRevision.oldValue + 1);
     assert.equal(await worker.evaluate(async () => (await ABEMALearningMemoryStore.read()).samples.length), 39960);
+    assert.equal((await preview()).trainingUsers, 999);
   } finally { await context.close(); }
 });
