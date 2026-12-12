@@ -86,6 +86,32 @@ function fixture(adjust = data => data) {
 }
 
 const tagMergeFile = tags => ({ text: async () => JSON.stringify({ format: 'abema-comment-analyzer-tag-merge', version: 1, tags }) });
+
+test('a delayed incremental read cannot resurrect comments after a concurrent reset', async () => {
+  const store = fixture(), page = await dashboard(store);
+  try {
+    await store.env.testStore.append([{ id: 'late', userId: 'u', message: 'late', createdAtMs: Date.now() }]);
+    const getSince = page.w.ABEMACommentStore.getSince;
+    let release, captured;
+    const snapshotReady = new Promise(resolve => captured = resolve);
+    const blocked = new Promise(resolve => release = resolve);
+    let first = true;
+    page.w.ABEMACommentStore.getSince = async (...args) => {
+      const result = await getSince(...args);
+      if (first) { first = false; captured(); await blocked; }
+      return result;
+    };
+    const oldRead = page.w.load(false);
+    await snapshotReady;
+    await store.local.set({ comments: [] });
+    // Give the reset-triggered load a turn; the old read is still awaiting its result.
+    await settle();
+    release();
+    await oldRead; await page.w.load(false); await settle();
+    assert.equal(page.el('total').textContent, '0');
+    assert.deepEqual(await store.env.comments(), []);
+  } finally { page.close(); }
+});
 const withoutTagData = state => Object.fromEntries(Object.entries(clone(state)).filter(([key]) => !['userTags', 'autoTagExclusions'].includes(key)));
 
 test('bulk tag preview writes nothing, confirmed import preserves non-tag data and is idempotent', async () => {

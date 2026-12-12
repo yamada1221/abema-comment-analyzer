@@ -332,21 +332,33 @@ async function importTransferFile(file) {
 }
 // The dashboard keeps its own copy of the history and, after a save, reads only the
 // records saved since its last read. Restore/clear/migration ("reset") reload it all.
-let storedCommentIndex=new Map(),storedCommentsSeq=0,commentsNeedReset=true;
-async function refreshStoredComments(){
-  if(commentsNeedReset){
-    commentsNeedReset=false;
-    const seq=await ABEMACommentStore.lastSeq();
-    const all=await ABEMACommentStore.getAll();
-    storedCommentIndex=new Map(all.map(c=>[ABEMACommentStore.keyOf(c),c]));
-    storedCommentsSeq=seq;
-  }else{
-    const {comments:added,lastSeq}=await ABEMACommentStore.getSince(storedCommentsSeq);
-    if(!added.length)return;
-    for(const c of added){const key=ABEMACommentStore.keyOf(c);storedCommentIndex.delete(key);storedCommentIndex.set(key,c);}
-    storedCommentsSeq=lastSeq;
-  }
-  storedComments=[...storedCommentIndex.values()].sort((a,b)=>(commentTime(a)||0)-(commentTime(b)||0));
+let storedCommentIndex=new Map(),storedCommentsSeq=0,commentsResetVersion=0,loadedCommentsVersion=-1;
+let storedCommentsQueue=Promise.resolve();
+function refreshStoredComments(){
+  const next=storedCommentsQueue.catch(()=>{}).then(async()=>{
+    for(;;){
+      const version=commentsResetVersion;
+      if(loadedCommentsVersion!==version){
+        const seq=await ABEMACommentStore.lastSeq();
+        const all=await ABEMACommentStore.getAll();
+        // A reset received during a read invalidates its result, even if it finishes last.
+        if(version!==commentsResetVersion)continue;
+        storedCommentIndex=new Map(all.map(c=>[ABEMACommentStore.keyOf(c),c]));
+        storedCommentsSeq=seq;
+        loadedCommentsVersion=version;
+      }else{
+        const {comments:added,lastSeq}=await ABEMACommentStore.getSince(storedCommentsSeq);
+        if(version!==commentsResetVersion)continue;
+        if(!added.length)return;
+        for(const c of added){const key=ABEMACommentStore.keyOf(c);storedCommentIndex.delete(key);storedCommentIndex.set(key,c);}
+        storedCommentsSeq=lastSeq;
+      }
+      storedComments=[...storedCommentIndex.values()].sort((a,b)=>(commentTime(a)||0)-(commentTime(b)||0));
+      return;
+    }
+  });
+  storedCommentsQueue=next;
+  return next;
 }
 // Automatic analysis uses the last 30 days (newest 100,000), like the service worker.
 function analysisWindowComments(){
@@ -456,7 +468,7 @@ $('refresh').onclick=()=>load();$('userSearch').oninput=()=>{userLimit=200;rende
     JSON.stringify(ABEMAUserTags.get(userTags,String(c.userId)))
   ]);
   download('abema-comments.csv',ABEMACsvExport.document(values),'text/csv;charset=utf-8');
-};chrome.storage.onChanged.addListener((c,a)=>{if(a!=='local')return;if(c.learningMemory||c.learningSelectedSamples)learningLastRun=0;const revision=c[ABEMACommentStore.REVISION_KEY]?.newValue;if(revision){if(revision.kind==='reset'){commentsNeedReset=true;load(false);}else scheduleCommentRefresh();}if(c.mutedUsers||c.learningAutoMutedUsers||c.autoMuteLog||c.userTags||c.learningMemory||c.learningSelectedSamples||c.autoTagSettings)load(false);if(c.moderationSettings)load(true);if(c.backgroundCaptureStatus)renderBackgroundCapture(c.backgroundCaptureStatus.newValue);if(c.autoProgramSettings)renderAutoProgramSettings(c.autoProgramSettings.newValue);if(c.autoProgramStatus)renderAutoProgramStatus(c.autoProgramStatus.newValue);if(c.historyLoadProgress)renderHistoryStatus(c.historyLoadProgress.newValue);if(c.commentPanelOpenStatus)renderCommentPanelOpenStatus(c.commentPanelOpenStatus.newValue);});
+};chrome.storage.onChanged.addListener((c,a)=>{if(a!=='local')return;if(c.learningMemory||c.learningSelectedSamples)learningLastRun=0;const revision=c[ABEMACommentStore.REVISION_KEY]?.newValue;if(revision){if(revision.kind==='reset'){commentsResetVersion++;load(false);}else scheduleCommentRefresh();}if(c.mutedUsers||c.learningAutoMutedUsers||c.autoMuteLog||c.userTags||c.learningMemory||c.learningSelectedSamples||c.autoTagSettings)load(false);if(c.moderationSettings)load(true);if(c.backgroundCaptureStatus)renderBackgroundCapture(c.backgroundCaptureStatus.newValue);if(c.autoProgramSettings)renderAutoProgramSettings(c.autoProgramSettings.newValue);if(c.autoProgramStatus)renderAutoProgramStatus(c.autoProgramStatus.newValue);if(c.historyLoadProgress)renderHistoryStatus(c.historyLoadProgress.newValue);if(c.commentPanelOpenStatus)renderCommentPanelOpenStatus(c.commentPanelOpenStatus.newValue);});
 
 let userTags = {};
 let tagEditorUser = null;

@@ -38,15 +38,8 @@
     return Number.isFinite(time) ? time : 0;
   }
 
-  // Monotonic within a context; the service worker is the only regular writer.
-  let lastIssuedSeq = 0;
-  function nextSeq() {
-    lastIssuedSeq = Math.max(lastIssuedSeq + 1, Date.now() * 1000);
-    return lastIssuedSeq;
-  }
-
-  function toRecord(comment) {
-    return { ...comment, _k: keyOf(comment), _t: timeOf(comment), _s: nextSeq() };
+  function toRecord(comment, seq) {
+    return { ...comment, _k: keyOf(comment), _t: timeOf(comment), _s: seq };
   }
 
   function fromRecord(record) {
@@ -90,12 +83,16 @@
       let result;
       tx.oncomplete = () => resolve(result);
       tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction was aborted'));
-      tx.onerror = event => { event.preventDefault?.(); };
-      try {
-        run(tx.objectStore(STORE), value => { result = value; });
-      } catch (error) {
+      // Do not cancel request errors: the default abort rolls back every write.
+      // Otherwise a partially failed migration could commit and delete its source.
+      const fail = error => {
         try { tx.abort(); } catch (_) {}
         reject(error);
+      };
+      try {
+        run(tx.objectStore(STORE), value => { result = value; }, fail);
+      } catch (error) {
+        fail(error);
       }
     });
   }
@@ -109,34 +106,31 @@
     await chrome.storage.local.set({ ...(extra || {}), [REVISION_KEY]: { kind, seq: seq || 0, at: Date.now() } });
   }
 
-  function putAll(store, comments) {
-    let seq = 0;
-    for (const comment of comments) {
-      const record = toRecord(comment);
-      seq = record._s;
-      store.put(record);
-    }
-    return seq;
+  function putAll(store, comments, done, fail, { replace = false } = {}) {
+    // Read and advance the persisted cursor in the same write transaction. This
+    // serializes writers across pages/workers and is independent of the wall clock.
+    store.index('seq').openKeyCursor(null, 'prev').onsuccess = event => {
+      try {
+        let seq = event.target.result?.key || 0;
+        if (replace) store.clear();
+        for (const comment of comments) store.put(toRecord(comment, ++seq));
+        done(replace && !comments.length ? 0 : seq);
+      } catch (error) { fail(error); }
+    };
   }
 
   // Writers. Callers that need ordering with restore/clear hold HISTORY_LOCK and must
   // have awaited ready() before taking it (ready() takes the same lock).
   async function append(comments, { extra } = {}) {
     const list = Array.isArray(comments) ? comments : [];
-    let seq = 0;
-    await transaction('readwrite', (store, done) => { seq = putAll(store, list); done(seq); });
+    const seq = await transaction('readwrite', (store, done, fail) => putAll(store, list, done, fail));
     await notify('append', seq, extra);
     return { count: list.length, lastSeq: seq };
   }
 
   async function replaceAll(comments, { extra } = {}) {
     const list = Array.isArray(comments) ? comments : [];
-    let seq = 0;
-    await transaction('readwrite', (store, done) => {
-      store.clear();
-      seq = putAll(store, list);
-      done(seq);
-    });
+    const seq = await transaction('readwrite', (store, done, fail) => putAll(store, list, done, fail, { replace: true }));
     await notify('reset', seq, extra);
     return { count: list.length, lastSeq: seq };
   }
@@ -162,7 +156,7 @@
       }
       let seq = 0;
       if (legacy && legacy.length) {
-        await transaction('readwrite', (store, done) => { seq = putAll(store, legacy); done(seq); });
+        seq = await transaction('readwrite', (store, done, fail) => putAll(store, legacy, done, fail));
       }
       if (data.comments !== undefined) await chrome.storage.local.remove('comments');
       if (data.comments !== undefined || Object.keys(update).length) {
