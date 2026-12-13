@@ -6,6 +6,8 @@
 
 ABEMAのコメントをブラウザ内で記録・集計し、投稿者単位で分析・ミュートするChrome拡張です。
 
+ライセンスは [MIT License](LICENSE) です。
+
 ## v0.13.4（開発版）
 
 v0.13.3 をもとに、コメントの保存方式を変えました（[#27](https://github.com/yamada1221/abema-comment-analyzer/issues/27)）。
