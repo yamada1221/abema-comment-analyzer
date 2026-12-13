@@ -1,18 +1,22 @@
 let fixedHistoryAnchor = null;
 let autoTagSettings, userLimit = 200, detailLimit = 500;
 let learningMemory = null;
+let entitlement;
 let learningSelectedSamples = { version: 1, samples: [] };
 let learningSampleBusy = false;
 const MAX_WINDOW_MINUTES=30*24*60; let storedComments=[],comments=[],mutedUsers=[],learningAutoMutedUsers=[],selected=null,windowMinutes=60,historyTargetTabId=null,learningResult=null,learningLastRun=0;
 const DEFAULT_MODERATION={enabled:false,emojiEnabled:false,emojiCount:3,emojiWindowSec:120,rateEnabled:true,rateCount:8,rateWindowSec:30,duplicateEnabled:true,duplicateCount:3,duplicateWindowSec:60,ngEnabled:true,ngWords:[],whitelistUsers:[],learningEnabled:false,learningMinComments:5,learningMinMutedUsers:3,learningMaxCommentsPerUser:40,learningCandidateThreshold:0.25,learningSelectedMatchThreshold:0.70,learningAutoMute:false,learningAutoMuteThreshold:0.40,learningNormalPenalty:0.75};
 const DEFAULT_AUTO_PROGRAM=ABEMAAutoPrograms.DEFAULTS;
-const STORAGE_SCHEMA_VERSION=6;
+const STORAGE_SCHEMA_VERSION=ABEMACommentStore.STORAGE_SCHEMA_VERSION;
+// The transfer file format did not change when comments moved to IndexedDB (v7), so
+// files keep v6 and stay readable by v0.13.3 for a rollback.
+const TRANSFER_SCHEMA_VERSION=6;
 const TRANSFER_FORMAT='abema-comment-analyzer-transfer';
 const TRANSFER_KEYS=['comments','mutedUsers','learningAutoMutedUsers','analysisWindowMinutes','moderationSettings','autoMuteLog','captureEnabled','lastCommentAt','autoProgramSettings','userTags','learningMemory','learningSelectedSamples','autoTagSettings','autoTagExclusions'];
 const $=id=>document.getElementById(id);
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function commentTime(c){return Number(c.createdAtMs||c.observedAt||0);}
-function analysisAnchor(){return fixedHistoryAnchor ?? (storedComments.reduce((latest,c)=>Math.max(latest,commentTime(c)||0),0)||Date.now());}
+function analysisAnchor(){return fixedHistoryAnchor ?? (storeBounds.newest||Date.now());}
 function formatDuration(minutes){if(minutes>=1440&&minutes%1440===0)return`${minutes/1440}日`;if(minutes<60)return`${minutes}分`;if(minutes%60===0)return`${minutes/60}時間`;return`${Math.floor(minutes/60)}時間${minutes%60}分`;}
 function currentWindowFromControls(){const value=Math.max(1,Number($('windowValue').value)||1);const unit=Number($('windowUnit').value)||1;return Math.min(MAX_WINDOW_MINUTES,Math.round(value*unit));}
 function syncControlsFromMinutes(minutes){if(minutes>=1440&&minutes%1440===0){$('windowValue').value=minutes/1440;$('windowUnit').value='1440';}else if(minutes>=60&&minutes%60===0){$('windowValue').value=minutes/60;$('windowUnit').value='60';}else{$('windowValue').value=minutes;$('windowUnit').value='1';}}
@@ -84,9 +88,12 @@ $('revokeSelectedMutes').onclick=()=>revokeAutoMutes([...selectedMuteUsers]);
 function setTransferStatus(message,isError=false){const el=$('transferStatus');el.textContent=message;el.style.color=isError?'#f99':'#aaa';}
 function renderSelectedLearningSamples() {
   const samples = learningSelectedSamples.samples;
-  $('learningSelectedCount').textContent = `${samples.length} / ${ABEMACommentLearning.MAX_SELECTED_SAMPLES}件`;
+  const {selectedSamples, trainingUsers} = ABEMACommentLearning.limits(entitlement);
+  const active = Math.min(selectedSamples, samples.length);
+  $('learningSelectedCount').textContent = `${active} / ${selectedSamples}件` + (active < samples.length ? `（保存 ${samples.length}件）` : '');
+  $('learningUserLimit').textContent = trainingUsers;
   $('learningSelectedList').innerHTML = samples.length ? `<ul>${samples.map((sample,i) => `<li>
-    <div class="learning-sample-heading"><b>${escapeHtml(sample.userId)}</b>
+    <div class="learning-sample-heading"><b>${escapeHtml(sample.userId)}</b>${i >= selectedSamples ? '（上限超過・学習休止中）' : ''}
       <button type="button" data-selected-remove="${i}" aria-describedby="selected-message-${i}" ${learningSampleBusy?'disabled':''}>学習指定を解除</button></div>
     <p id="selected-message-${i}" class="msg">${escapeHtml(sample.message)}</p>
     <span class="time">${escapeHtml(new Date(sample.createdAtMs).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'}))}</span>
@@ -125,20 +132,64 @@ async function changeSelectedLearningComment(commentKey, remove = false) {
   }
 }
 
-function renderLearningCandidates(settings,force=false) {
-  const box=$('learningCandidates'),status=$('learningStatus'),cfg={...DEFAULT_MODERATION,...(settings||{})};
-  if(!cfg.learningEnabled){learningResult=null;box.innerHTML='';status.textContent='学習型ミュートは無効です。指定したコメントは保存されています。';return;}
-  if(!globalThis.ABEMACommentLearning){box.innerHTML='';status.textContent='学習モデルを読み込めませんでした。';return;}
-  const now=Date.now();
-  if(force||!learningResult||now-learningLastRun>=10000){
-    learningResult=ABEMACommentLearning.analyze(storedComments,mutedUsers,cfg.whitelistUsers||[],
-      {...cfg,learningMemory,learningSelectedSamples,learningTrainingExcludedUsers:learningAutoMutedUsers});
-    learningLastRun=now;
+// Candidates come from the service worker, which analyses the last 30 days itself, so
+// the dashboard only reads the period it shows (#34). No mute is applied by asking.
+let learningRequest = null, learningSettingsKey = '', learningInputVersion = 0;
+function clearLearningPreview() {
+  learningRequest = null;
+  learningResult = null;
+  learningLastRun = 0;
+}
+function renderLearningCandidates(settings, force = false, drawCached = true) {
+  const cfg = {...DEFAULT_MODERATION, ...(settings || {})};
+  if (!cfg.learningEnabled) {
+    clearLearningPreview();
+    if (drawCached) paintLearningCandidates(cfg);
+    return;
   }
+  const key = JSON.stringify(cfg);
+  const forced = force || learningLastRun === 0 || key !== learningSettingsKey;
+  if (forced || (!learningRequest && (!learningResult || Date.now() - learningLastRun >= 10000))) {
+    if (forced) learningResult = null;
+    learningSettingsKey = key;
+    learningLastRun = Date.now();
+    const request = Promise.resolve().then(() => chrome.runtime.sendMessage({
+      source:'abema-comment-analyzer', type:'PREVIEW_LEARNING_CANDIDATES', moderation:cfg, force:forced
+    }));
+    learningRequest = request;
+    request.catch(error => ({error:String(error?.message || error)})).then(result => {
+      if (learningRequest !== request) return;
+      learningRequest = null;
+      learningResult = result?.ok ? result : {ready:false, reason:`学習型ミュートの分析に失敗しました: ${result?.error || '応答がありません'}`};
+      paintLearningCandidates(cfg);
+    });
+  }
+  // Automatic refreshes after new comments only ask for a new answer when due; the
+  // answer draws itself, so the cached one is not redrawn every time.
+  if (drawCached) paintLearningCandidates(cfg);
+}
+// Every change to the candidate box goes through here. Like the comment lists, it is left
+// alone while text in the page is selected so a copy is not lost (#41 review); when the
+// selection ends it is drawn from the state at that moment, never from a held answer that
+// a later settings change has made stale.
+function paintLearningCandidates(cfg) {
+  if (textSelectedInPage()) { learningDrawHeld = true; return; }
+  learningDrawHeld = false;
+  const box = $('learningCandidates'), status = $('learningStatus');
+  if (!cfg.learningEnabled) {
+    box.innerHTML = '';
+    status.textContent = '学習型ミュートは無効です。指定したコメントは保存されています。';
+  } else if (!learningResult) {
+    box.innerHTML = '';
+    status.textContent = '学習型ミュートの候補を分析しています…';
+  } else drawLearningCandidates(cfg);
+}
+function drawLearningCandidates(cfg) {
+  const box=$('learningCandidates'),status=$('learningStatus');
   if(!learningResult.ready){box.innerHTML='';status.textContent=learningResult.reason||'学習データが不足しています。';return;}
   const auto=cfg.learningAutoMute?` / 自動ミュート ${Math.round(Number(cfg.learningAutoMuteThreshold||0.40)*100)}%以上`:' / 候補表示のみ';
   const source=learningResult.mode==='selected-comments'?`指定したコメント ${learningResult.selectedSamples}件`:`学習元 ${learningResult.trainingUsers}人`;
-  status.textContent=`${source} / 比較対象 ${learningResult.normalUsers||0}人 / 候補 ${learningResult.candidates.length}人${auto}`;
+  status.textContent=`${source} / 比較対象 ${learningResult.normalUsers||0}人 / 候補 ${learningResult.candidateCount??learningResult.candidates.length}人${auto}`;
   box.innerHTML=learningResult.candidates.length?learningResult.candidates.slice(0,50).map(x=>`<div class="learning-candidate">
     <b>${escapeHtml(x.userId)}</b> — 類似度 <b>${(x.score*100).toFixed(1)}%</b> / ${x.commentCount}件
     <button type="button" data-learnmute="${escapeHtml(x.userId)}">ミュート</button>
@@ -153,7 +204,21 @@ function renderLearningCandidates(settings,force=false) {
   document.querySelectorAll('[data-learnwhite]').forEach(b=>b.onclick=async()=>{const uid=b.dataset.learnwhite;const d=await chrome.storage.local.get('moderationSettings');const next={...DEFAULT_MODERATION,...(d.moderationSettings||{})};next.whitelistUsers=[...new Set([...(next.whitelistUsers||[]).map(String),uid])];learningLastRun=0;await chrome.storage.local.set({moderationSettings:next});});
 }
 async function ensureStorageSchema(){const manifest=chrome.runtime.getManifest();const d=await chrome.storage.local.get(['storageSchemaVersion','installedExtensionVersion']);const current=Number(d.storageSchemaVersion)||0;if(current>STORAGE_SCHEMA_VERSION){setTransferStatus(`このデータは新しい保存形式 v${current} です。拡張機能を最新版へ更新してください。`,true);return;}if(current<STORAGE_SCHEMA_VERSION){await chrome.storage.local.set({storageSchemaVersion:STORAGE_SCHEMA_VERSION,lastSchemaMigrationAt:Date.now(),lastSchemaMigrationFrom:current});}if(d.installedExtensionVersion!==manifest.version){await chrome.storage.local.set({installedExtensionVersion:manifest.version,lastVersionUpgradeAt:Date.now(),previousExtensionVersion:d.installedExtensionVersion||null});}$('versionInfo').textContent=`v${manifest.version} / 保存形式 ${STORAGE_SCHEMA_VERSION}`;}
-async function exportTransfer(){try{const all=await chrome.storage.local.get(TRANSFER_KEYS);const data={};for(const key of TRANSFER_KEYS)if(Object.prototype.hasOwnProperty.call(all,key))data[key]=all[key];data.userTags=ABEMAUserTags.normalizeMap(data.userTags);data.autoTagExclusions=ABEMAAutoUserTags.normalizeExclusions(data.autoTagExclusions);data.learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(data.learningSelectedSamples);const manifest=chrome.runtime.getManifest();const payload={format:TRANSFER_FORMAT,schemaVersion:STORAGE_SCHEMA_VERSION,extensionVersion:manifest.version,exportedAt:new Date().toISOString(),data};const stamp=new Date().toISOString().replace(/[-:]/g,'').replace(/T/,'-').replace(/\..+$/,'');download(`abema-comment-analyzer-transfer-v${manifest.version}-${stamp}.json`,JSON.stringify(payload,null,2),'application/json');setTransferStatus(`引継ぎファイルを書き出しました。コメント ${Array.isArray(data.comments)?data.comments.length:0}件、ミュート ${(data.mutedUsers||[]).length}件、タグ付きユーザー ${Object.keys(data.userTags).length}件を含みます。`);}catch(e){setTransferStatus(`書き出しに失敗しました: ${e.message||e}`,true);}}
+async function transferSettings() {
+  return ABEMALearningMemoryStore.withLock(async store => {
+    const data = await chrome.storage.local.get(TRANSFER_KEYS.filter(key => key !== 'comments' && key !== 'learningMemory'));
+    const memory = await store.read();
+    if (memory !== undefined) data.learningMemory = memory;
+    return data;
+  });
+}
+// The history is never pruned, so the export reads it page by page and joins JSON
+// text, instead of holding every comment object plus a pretty-printed copy (#34).
+async function transferCommentsJson(){const pieces=[];await ABEMACommentStore.forEachPage(page=>{for(const c of page)pieces.push(pieces.length?','+JSON.stringify(c):JSON.stringify(c));});return {count:pieces.length,parts:pieces};}
+// One JSON object per line, as parts for download().
+function jsonArrayParts(list,map=x=>x){const out=['['];list.forEach((x,i)=>out.push((i?',\n':'\n')+JSON.stringify(map(x))));out.push(list.length?'\n]':']');return out;}
+function transferJson(payload,commentParts){const {data,...head}=payload;const rest=JSON.stringify(data);const body=rest.length>2?rest.slice(0,-1)+',':'{';return [JSON.stringify(head).slice(0,-1)+',"data":'+body+'"comments":[',...commentParts,']}}'];}
+async function exportTransfer(){try{const data=await transferSettings();data.userTags=ABEMAUserTags.normalizeMap(data.userTags);data.autoTagExclusions=ABEMAAutoUserTags.normalizeExclusions(data.autoTagExclusions);data.learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(data.learningSelectedSamples);const manifest=chrome.runtime.getManifest();const payload={format:TRANSFER_FORMAT,schemaVersion:TRANSFER_SCHEMA_VERSION,extensionVersion:manifest.version,exportedAt:new Date().toISOString(),data};const commentJson=await transferCommentsJson();const stamp=new Date().toISOString().replace(/[-:]/g,'').replace(/T/,'-').replace(/\..+$/,'');download(`abema-comment-analyzer-transfer-v${manifest.version}-${stamp}.json`,transferJson(payload,commentJson.parts),'application/json');setTransferStatus(`引継ぎファイルを書き出しました。コメント ${commentJson.count}件、ミュート ${(data.mutedUsers||[]).length}件、タグ付きユーザー ${Object.keys(data.userTags).length}件を含みます。`);}catch(e){setTransferStatus(`書き出しに失敗しました: ${e.message||e}`,true);}}
 function validateTransferData(data) {
   const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
   const id = value => (typeof value === 'string' && !!value.trim()) ||
@@ -168,15 +233,22 @@ function validateTransferData(data) {
     if (Object.hasOwn(value, key)) check(valid(value[key]), `${prefix}.${key}`);
   };
   const comment = value => object(value) && id(value.userId) && typeof value.message === 'string' &&
-    ['createdAtMs', 'observedAt'].every(key => !Object.hasOwn(value, key) || time(value[key]));
+    ['createdAtMs', 'observedAt'].every(key => !Object.hasOwn(value, key) || time(value[key])) &&
+    ['pageUrl', 'pageTitle'].every(key => !Object.hasOwn(value, key) || typeof value[key] === 'string') &&
+    ['id', 'commentId'].every(key => !Object.hasOwn(value, key) ||
+      typeof value[key] === 'string' || (typeof value[key] === 'number' && Number.isFinite(value[key]))) &&
+    ['timestampReliable', 'isOwner'].every(key => !Object.hasOwn(value, key) || typeof value[key] === 'boolean');
   check(object(data), 'data');
   if (Object.hasOwn(data, 'autoTagSettings')) ABEMACommentTools.normalizeTagSettings(data.autoTagSettings);
   if (Object.hasOwn(data, 'autoLabelSettings')) ABEMACommentTools.migrateLabelSettings(data.autoLabelSettings);
   if (Object.hasOwn(data, 'autoTagExclusions')) ABEMAAutoUserTags.normalizeExclusions(data.autoTagExclusions);
+  // History is no longer pruned, so a backup may hold any number of comments; the
+  // 256MB file-size check above bounds memory. Validate before any storage write.
   optional(data, 'comments', value => Array.isArray(value) && value.every(comment), 'data');
   for (const key of ['mutedUsers', 'learningAutoMutedUsers']) optional(data, key, ids, 'data');
   optional(data, 'captureEnabled', value => typeof value === 'boolean', 'data');
-  optional(data, 'analysisWindowMinutes', value => Number.isFinite(value) && value > 0, 'data');
+  optional(data, 'analysisWindowMinutes', value =>
+    Number.isFinite(value) && value >= 1 && value <= MAX_WINDOW_MINUTES, 'data');
   optional(data, 'lastCommentAt', value => value === null || time(value), 'data');
   optional(data, 'autoMuteLog', value => Array.isArray(value) && value.every(entry =>
     object(entry) && id(entry.userId) && typeof entry.reason === 'string' &&
@@ -184,18 +256,36 @@ function validateTransferData(data) {
   if (Object.hasOwn(data, 'moderationSettings')) {
     const settings = data.moderationSettings;
     check(object(settings), 'moderationSettings');
+    // Settings imported from a file bypass the dashboard's input clamps.
+    // Reject negative, unbounded and out-of-range values before any write.
+    const countKeys = new Set(['emojiCount', 'rateCount', 'duplicateCount',
+      'learningMinComments', 'learningMinMutedUsers', 'learningMaxCommentsPerUser']);
+    const secondsKeys = new Set(['emojiWindowSec', 'rateWindowSec', 'duplicateWindowSec']);
+    const thresholdKeys = new Set(['learningCandidateThreshold', 'learningSelectedMatchThreshold',
+      'learningAutoMuteThreshold', 'learningNormalPenalty']);
     for (const [key, fallback] of Object.entries(DEFAULT_MODERATION)) {
-      optional(settings, key, Array.isArray(fallback) ? strings :
-        typeof fallback === 'number' ? Number.isFinite : value => typeof value === typeof fallback,
-      'moderationSettings');
+      let validator;
+      if (Array.isArray(fallback)) validator = strings;
+      else if (typeof fallback === 'number') {
+        validator = value => Number.isFinite(value) && (
+          countKeys.has(key) ? value >= (key === 'rateCount' || key === 'duplicateCount' ||
+            key === 'learningMinComments' ? 2 : 1) && value <= 100000 :
+          secondsKeys.has(key) ? value >= 1 && value <= 86400 :
+          thresholdKeys.has(key) ? value >= 0 && value <= 1 :
+          value >= 0 && value <= 100000
+        );
+      } else validator = value => typeof value === typeof fallback;
+      optional(settings, key, validator, 'moderationSettings');
     }
   }
   if (Object.hasOwn(data, 'autoProgramSettings')) {
     const settings = data.autoProgramSettings;
     check(object(settings), 'autoProgramSettings');
     for (const [key, fallback] of Object.entries(DEFAULT_AUTO_PROGRAM)) {
-      if (key !== 'days') optional(settings, key, typeof fallback === 'number' ? Number.isFinite :
-        value => typeof value === typeof fallback, 'autoProgramSettings');
+      if (key !== 'days') optional(settings, key,
+        typeof fallback === 'number' ? value => Number.isInteger(value) &&
+          value >= 1 && value <= 1000 :
+          value => typeof value === typeof fallback, 'autoProgramSettings');
     }
     optional(settings, 'days', value => Array.isArray(value) &&
       value.every(day => Number.isInteger(day) && day >= 0 && day <= 6), 'autoProgramSettings');
@@ -207,24 +297,56 @@ function validateTransferData(data) {
       optional(settings, key, value => /^([01]\d|2[0-3]):[0-5]\d$/.test(value), 'autoProgramSettings');
     }
   }
-  optional(data, 'learningMemory', value => value === null ||
-    (object(value) && value.version === 1 && Array.isArray(value.samples) && value.samples.every(comment)), 'data');
+  // A transfer carries the saved examples, including inactive ones after a downgrade.
+  optional(data, 'learningMemory', value => {
+    if (value === null) return true;
+    const maxUsers = ABEMACommentLearning.limits('paid').trainingUsers, perUser = ABEMACommentLearning.PER_USER;
+    if (!object(value) || value.version !== 1 || !Array.isArray(value.samples) || value.samples.length > maxUsers * perUser) return false;
+    const counts = new Map();
+    return value.samples.every(c => {
+      if (!comment(c)) return false;
+      const uid = String(c.userId), count = (counts.get(uid) || 0) + 1;
+      counts.set(uid, count);
+      return count <= perUser && counts.size <= maxUsers;
+    });
+  }, 'data');
 }
 
 async function importTransferFile(file) {
   try {
     if (!file) return;
-    const payload = JSON.parse(await file.text());
+    // A malformed or gigantic backup must not exhaust Chrome memory by default.
+    const maxBytes = 256 * 1024 * 1024;
+    if (Number.isFinite(file.size) && file.size > maxBytes) {
+      throw new Error('256MBを超える引継ぎファイルは読み込めません');
+    }
+    const jsonText = await file.text();
+    if (typeof jsonText !== 'string' || jsonText.length > maxBytes) {
+      throw new Error('引継ぎファイルが大きすぎるか読み込めません');
+    }
+    const payload = JSON.parse(jsonText);
     if (!payload || payload.format !== TRANSFER_FORMAT) {
       throw new Error('ABEMA Comment Analyzerの引継ぎファイルではありません');
     }
     const schema = payload.schemaVersion ?? 0;
     if (!Number.isInteger(schema) || schema < 0) throw new Error('保存形式の番号が正しくありません');
-    if (schema > STORAGE_SCHEMA_VERSION) {
+    if (schema > TRANSFER_SCHEMA_VERSION) {
       throw new Error(`引継ぎデータの保存形式 v${schema} はこの拡張では新しすぎます。先に最新版へ更新してください`);
     }
     // Validate every imported field before the first storage write.
     validateTransferData(payload.data);
+    const recording = payload.data.captureEnabled === true;
+    const schedule = payload.data.autoProgramSettings?.enabled === true;
+    const effects = [
+      '現在保存しているコメント・タグ・ミュート・設定の一部が上書きされます。',
+      recording ? '復元後、コメント記録がONになります。' : '',
+      schedule ? '復元後、指定番組の自動起動・記録設定がONになります。' : '',
+      '引継ぎデータを復元しますか？'
+    ].filter(Boolean).join('\n');
+    if (!window.confirm(effects)) {
+      setTransferStatus('引継ぎをキャンセルしました。既存データは変更していません。');
+      return;
+    }
     const restore = {};
     for (const key of TRANSFER_KEYS) {
       if (Object.hasOwn(payload.data, key)) restore[key] = payload.data[key];
@@ -232,24 +354,51 @@ async function importTransferFile(file) {
     if (!Object.hasOwn(restore, 'autoTagSettings') && Object.hasOwn(payload.data, 'autoLabelSettings')) {
       restore.autoTagSettings = ABEMACommentTools.migrateLabelSettings(payload.data.autoLabelSettings);
     }
+    // The two IndexedDB stores publish their own revision keys.
+    const restoredComments = Object.hasOwn(restore, 'comments') ? restore.comments : null;
+    delete restore.comments;
     restore.storageSchemaVersion = STORAGE_SCHEMA_VERSION;
     restore.lastTransferImportAt = Date.now();
+    // Notify the session writer even if captureEnabled already has this value.
+    // A partial backup without a recording flag must keep the original preference.
+    restore.lastTransferCapturePreference = {
+      importedAt: restore.lastTransferImportAt,
+      enabled: Object.hasOwn(restore, 'captureEnabled') ? restore.captureEnabled : null
+    };
     restore.lastTransferSourceVersion = String(payload.extensionVersion || 'unknown');
     if (Object.hasOwn(restore, 'userTags')) restore.userTags = ABEMAUserTags.normalizeMap(restore.userTags);
     if (Object.hasOwn(restore, 'learningSelectedSamples')) {
       restore.learningSelectedSamples = ABEMACommentLearning.normalizeSelectedSamples(restore.learningSelectedSamples);
     }
-    await withUserTagsLock(() => navigator.locks.request('abema-learning-memory', async () => {
+    // ready() takes the history lock itself, so run it before the nested locks below.
+    await ABEMACommentStore.ready();
+    await withUserTagsLock(() => ABEMALearningMemoryStore.withLock(async store => {
       if (Object.hasOwn(restore, 'learningMemory')) {
-        const existing = await chrome.storage.local.get(['mutedUsers', 'learningAutoMutedUsers', 'moderationSettings']);
+        const existing = await chrome.storage.local.get(['mutedUsers', 'learningAutoMutedUsers', 'moderationSettings','entitlement']);
         restore.learningMemory = ABEMACommentLearning.updateMemory(restore.learningMemory, [],
           restore.mutedUsers || existing.mutedUsers,
           [...(restore.learningAutoMutedUsers || existing.learningAutoMutedUsers || []),
-            ...((restore.moderationSettings || existing.moderationSettings || {}).whitelistUsers || [])]);
+            ...((restore.moderationSettings || existing.moderationSettings || {}).whitelistUsers || [])], Date.now(), {entitlement:existing.entitlement});
       }
-      await navigator.locks.request('abema-comment-history', () => chrome.storage.local.set(restore));
+      await navigator.locks.request('abema-comment-history', async () => {
+        // Re-read under the write lock: another page may have upgraded storage
+        // while the file was being read or the confirmation was open.
+        const current = await chrome.storage.local.get('storageSchemaVersion');
+        if (Number(current.storageSchemaVersion) > STORAGE_SCHEMA_VERSION) {
+          throw new Error('新しい保存形式のデータは上書きできません。拡張機能を最新版へ更新してください。');
+        }
+        const restoreComments = async () => { if (restoredComments) await ABEMACommentStore.replaceAll(restoredComments); };
+        if (Object.hasOwn(restore, 'learningMemory')) {
+          const memory = restore.learningMemory;
+          delete restore.learningMemory;
+          await store.write(memory, restore, restoreComments);
+        } else {
+          await restoreComments();
+          await chrome.storage.local.set(restore);
+        }
+      });
     }));
-    setTransferStatus(`引継ぎ完了: v${payload.extensionVersion || '?'} のデータを復元しました。コメント ${restore.comments?.length || 0}件、ミュート ${restore.mutedUsers?.length || 0}件。${Object.hasOwn(restore, 'userTags') ? 'タグも復元しました。' : '旧形式のため現在のタグは保持しました。'}`);
+    setTransferStatus(`引継ぎ完了: v${payload.extensionVersion || '?'} のデータを復元しました。コメント ${restoredComments ? restoredComments.length : 0}件、ミュート ${restore.mutedUsers?.length || 0}件。${Object.hasOwn(restore, 'userTags') ? 'タグも復元しました。' : '旧形式のため現在のタグは保持しました。'}`);
     await ABEMAAutoUserTags.refresh();
     await load();
   } catch (e) {
@@ -258,12 +407,102 @@ async function importTransferFile(file) {
     $('transferFile').value = '';
   }
 }
-async function load(renderForms=true){const d=await chrome.storage.local.get(['comments','mutedUsers','learningAutoMutedUsers','analysisWindowMinutes','historyLoadProgress','commentPanelOpenStatus','moderationSettings','autoMuteLog','autoProgramSettings','autoProgramStatus','userTags','learningMemory','learningSelectedSamples','autoTagSettings','backgroundCaptureStatus']);autoTagSettings=d.autoTagSettings;renderBackgroundCapture(d.backgroundCaptureStatus);learningMemory=d.learningMemory;learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(d.learningSelectedSamples);userTags=ABEMAUserTags.normalizeMap(d.userTags);storedComments=Array.isArray(d.comments)?d.comments:[];mutedUsers=(d.mutedUsers||[]).map(String);learningAutoMutedUsers=(d.learningAutoMutedUsers||[]).map(String);windowMinutes=Math.min(MAX_WINDOW_MINUTES,Math.max(1,Number(d.analysisWindowMinutes)||60));syncControlsFromMinutes(windowMinutes);renderHistoryStatus(d.historyLoadProgress);renderCommentPanelOpenStatus(d.commentPanelOpenStatus);if(renderForms){renderModerationSettings(d.moderationSettings);renderAutoProgramSettings(d.autoProgramSettings);}renderAutoProgramStatus(d.autoProgramStatus);renderAutoMuteLog(d.autoMuteLog);renderSelectedLearningSamples();renderLearningCandidates(d.moderationSettings);applyFilter();}
+// The dashboard keeps a copy of only the windows it can show (#34): up to 30 days
+// before the analysis anchor (the newest comment, or a fixed time), plus the last 30
+// days for learned-mute candidates. History is never pruned, so reading all of it on
+// every open would grow without bound. After a save it reads only the records saved
+// since its last read; restore/clear/migration ("reset") and anchor changes reload.
+let storedCommentIndex=new Map(),storedCommentsSeq=0,commentsResetVersion=0,loadedCommentsVersion=-1;
+let storedCommentsQueue=Promise.resolve();
+let storeBounds={count:0,oldest:0,newest:0},storeBoundsAt=0,storeBoundsStale=false,storeBoundsTimer=null,loadedRanges=[];
+// Tests may shorten the 15 s summary refresh before the dashboard loads.
+const STORE_BOUNDS_REFRESH_MS=Number(globalThis.ABEMA_STORE_BOUNDS_REFRESH_MS)||15000;
+// Only the period on screen: windowMinutes before the anchor (the newest comment, or
+// a fixed time). Learned-mute candidates are computed by the service worker.
+function desiredCommentRanges(){
+  const base=fixedHistoryAnchor ?? (storeBounds.newest||Date.now());
+  return [{from:base-windowMinutes*60000,to:fixedHistoryAnchor===null?Infinity:base}];
+}
+function inCommentRanges(time,ranges){return ranges.some(r=>time>=r.from&&time<=r.to);}
+function rangesCover(outer,inner){return inner.every(r=>outer.some(l=>r.from>=l.from&&r.to<=l.to));}
+// Counting is a full index scan, so the total is refreshed at most every 15 s while
+// saves arrive. A pending refresh always runs once more after the last save, so the
+// summary settles on the final count even when no further save follows.
+function scheduleStoreBoundsRefresh(){
+  if(storeBoundsTimer!==null)return;
+  storeBoundsTimer=setTimeout(()=>{storeBoundsTimer=null;if(storeBoundsStale)scheduleCommentRefresh();},Math.max(0,STORE_BOUNDS_REFRESH_MS-(Date.now()-storeBoundsAt)));
+}
+function refreshStoredComments(){
+  const next=storedCommentsQueue.catch(()=>{}).then(async()=>{
+    for(;;){
+      const version=commentsResetVersion;
+      if(loadedCommentsVersion!==version){
+        const seq=await ABEMACommentStore.lastSeq();
+        const found=await ABEMACommentStore.bounds();
+        // A reset received during a read invalidates its result, even if it finishes last.
+        if(version!==commentsResetVersion)continue;
+        storeBounds=found;storeBoundsAt=Date.now();storeBoundsStale=false;
+        const ranges=desiredCommentRanges();
+        const parts=await Promise.all(ranges.map(r=>ABEMACommentStore.getRange(r)));
+        if(version!==commentsResetVersion)continue;
+        storedCommentIndex=new Map(parts.flat().map(c=>[ABEMACommentStore.keyOf(c),c]));
+        storedCommentsSeq=seq;loadedRanges=ranges;
+        loadedCommentsVersion=version;
+      }else{
+        const {comments:added,lastSeq}=await ABEMACommentStore.getSince(storedCommentsSeq);
+        if(version!==commentsResetVersion)continue;
+        let newestMayHaveMoved=false;
+        for(const c of added){
+          const t=ABEMACommentStore.timeOf(c),key=ABEMACommentStore.keyOf(c);
+          const before=storedCommentIndex.get(key);
+          // A re-save with an earlier time can move the newest comment backwards.
+          if(before&&ABEMACommentStore.timeOf(before)>=storeBounds.newest&&t<ABEMACommentStore.timeOf(before))newestMayHaveMoved=true;
+          if(t>storeBounds.newest)storeBounds.newest=t;
+          if(t&&(!storeBounds.oldest||t<storeBounds.oldest))storeBounds.oldest=t;
+          storedCommentIndex.delete(key);
+          if(inCommentRanges(t,loadedRanges))storedCommentIndex.set(key,c);
+        }
+        storedCommentsSeq=lastSeq;
+        if(added.length)storeBoundsStale=true;
+        let boundsChanged=false;
+        if(storeBoundsStale){
+          if(newestMayHaveMoved||Date.now()-storeBoundsAt>=STORE_BOUNDS_REFRESH_MS){
+            const found=await ABEMACommentStore.bounds();
+            if(version!==commentsResetVersion)continue;
+            storeBounds=found;storeBoundsAt=Date.now();storeBoundsStale=false;boundsChanged=true;
+          }else scheduleStoreBoundsRefresh();
+        }
+        const ranges=desiredCommentRanges();
+        // The period now needed reaches outside what was read (a longer window, or the
+        // newest comment moved back): read it again.
+        if(!rangesCover(loadedRanges,ranges)){commentsResetVersion++;continue;}
+        if(!added.length&&!boundsChanged&&ranges.every((r,i)=>loadedRanges[i]&&r.from===loadedRanges[i].from&&r.to===loadedRanges[i].to))return;
+        // The latest-anchored window moves forward with new comments; drop what left it.
+        for(const [key,c] of storedCommentIndex)if(!inCommentRanges(ABEMACommentStore.timeOf(c),ranges))storedCommentIndex.delete(key);
+        loadedRanges=ranges;
+      }
+      storedComments=[...storedCommentIndex.values()].sort((a,b)=>(commentTime(a)||0)-(commentTime(b)||0));
+      return;
+    }
+  });
+  storedCommentsQueue=next;
+  return next;
+}
+// A different anchor needs a different window: reload it, then redraw.
+async function reloadCommentRange(){commentsResetVersion++;await refreshStoredComments();applyFilter();}
+// The window controls follow storage only when the saved value changes (here or in
+// another page), so a refresh never undoes what the user is typing.
+let lastStoredWindowMinutes=null;
+// Settings of the last full load, and whether the candidate box waits for a selection to end.
+let lastLearningSettings,learningDrawHeld=false;
+async function load(renderForms=true){const previewVersion=learningInputVersion;const d=await chrome.storage.local.get(['mutedUsers','learningAutoMutedUsers','analysisWindowMinutes','historyLoadProgress','commentPanelOpenStatus','moderationSettings','autoMuteLog','autoProgramSettings','autoProgramStatus','userTags','learningSelectedSamples','entitlement','autoTagSettings','backgroundCaptureStatus']);autoTagSettings=d.autoTagSettings;renderBackgroundCapture(d.backgroundCaptureStatus);entitlement=d.entitlement;learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(d.learningSelectedSamples);userTags=ABEMAUserTags.normalizeMap(d.userTags);mutedUsers=(d.mutedUsers||[]).map(String);learningAutoMutedUsers=(d.learningAutoMutedUsers||[]).map(String);const storedWindow=Math.min(MAX_WINDOW_MINUTES,Math.max(1,Number(d.analysisWindowMinutes)||60));if(storedWindow!==lastStoredWindowMinutes){lastStoredWindowMinutes=storedWindow;windowMinutes=storedWindow;syncControlsFromMinutes(windowMinutes);}await refreshStoredComments();renderHistoryStatus(d.historyLoadProgress);renderCommentPanelOpenStatus(d.commentPanelOpenStatus);if(renderForms){renderModerationSettings(d.moderationSettings);renderAutoProgramSettings(d.autoProgramSettings);}renderAutoProgramStatus(d.autoProgramStatus);renderAutoMuteLog(d.autoMuteLog);renderSelectedLearningSamples();lastLearningSettings=d.moderationSettings;if(previewVersion===learningInputVersion)renderLearningCandidates(d.moderationSettings);
+  // Settings saved in another page must not take away a selection here either (#41 review).
+  redrawUnlessSelecting();}
 function applyFilter(){const anchor=analysisAnchor(),span=windowMinutes*60000;comments=storedComments.filter(c=>{const t=commentTime(c);return t&&anchor-t>=0&&anchor-t<=span;});render();}
 function groups(){const m=new Map();for(const c of comments){const u=String(c.userId||'unknown');if(!m.has(u))m.set(u,[]);m.get(u).push(c);}return[...m].map(([userId,list])=>({userId,list,count:list.length})).sort((a,b)=>b.count-a.count);}
 function avgGap(list){if(list.length<2)return'-';const t=list.map(commentTime).sort((a,b)=>a-b);let s=0;for(let i=1;i<t.length;i++)s+=t[i]-t[i-1];const sec=s/(t.length-1)/1000;return sec<60?`${sec.toFixed(1)}秒`:`${(sec/60).toFixed(1)}分`;}
 function render(){ABEMAExplorer.refresh(comments,mutedUsers,autoTagSettings,userTags);const gs=groups();$('total').textContent=comments.length;$('unique').textContent=gs.length;$('muted').textContent=mutedUsers.length;const top=gs.slice(0,10).reduce((s,g)=>s+g.count,0);$('topShare').textContent=comments.length?`${(top/comments.length*100).toFixed(1)}%`:'0%';$('timelineTitle').textContent=`${fixedHistoryAnchor===null?'最新コメント基準':new Date(fixedHistoryAnchor).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})+'基準'}・直近${formatDuration(windowMinutes)}のコメント数推移`;renderAvailableSpan();renderTimeline();renderTagFilter();renderUsers(gs);if(selected)renderDetail(selected);}
-function renderAvailableSpan(){if(!storedComments.length){$('availableSpan').textContent='保存データなし';return;}const times=storedComments.map(commentTime).filter(Boolean);if(!times.length){$('availableSpan').textContent='保存データなし';return;}const oldest=times.reduce((a,b)=>Math.min(a,b),Infinity),newest=times.reduce((a,b)=>Math.max(a,b),0);const mins=Math.max(1,Math.round((newest-oldest)/60000));$('availableSpan').textContent=`保存中: ${formatDuration(mins)} / ${storedComments.length}件 / ${new Date(oldest).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})} ～ ${new Date(newest).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})}`;}
+function renderAvailableSpan(){const {count,oldest,newest}=storeBounds;if(!count||!oldest){$('availableSpan').textContent='保存データなし';return;}const mins=Math.max(1,Math.round((newest-oldest)/60000));$('availableSpan').textContent=`保存中: ${formatDuration(mins)} / ${count}件 / ${new Date(oldest).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})} ～ ${new Date(newest).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})}`;}
 function renderUsers(gs){const q=$('userSearch').value.toLowerCase();const visible=tagFilteredGroups(gs).filter(g=>!q||g.userId.toLowerCase().includes(q)||ABEMAUserTags.get(userTags,g.userId).some(tag=>tag.toLowerCase().includes(q))||g.list.some(c=>String(c.message||'').toLowerCase().includes(q)));$('userListStatus').textContent=`${visible.length}ユーザー中 ${Math.min(userLimit,visible.length)}人表示 / 件数・割合は分析時間内のコメントが対象です。`;$('moreUsers').hidden=visible.length<=userLimit;$('usersBody').innerHTML=visible.slice(0,userLimit).map(g=>`<tr data-user="${escapeHtml(g.userId)}"><td>${escapeHtml(g.userId)}${tagBadges(g.userId)}</td><td>${g.count}</td><td>${comments.length?(g.count/comments.length*100).toFixed(1):0}%</td><td>${avgGap(g.list)}</td><td><button class="mute" data-mute="${escapeHtml(g.userId)}">${mutedUsers.includes(g.userId)?'解除':'ミュート'}</button></td></tr>`).join('');document.querySelectorAll('tr[data-user]').forEach(tr=>tr.onclick=e=>{if(e.target.dataset.mute)return;selectUser(tr.dataset.user);});document.querySelectorAll('[data-mute]').forEach(b=>b.onclick=async e=>{e.stopPropagation();await toggleMute(b.dataset.mute);});}
 async function toggleMute(uid) {
   const state = await navigator.locks.request('abema-learning-memory', async () => {
@@ -291,7 +530,7 @@ function renderDetail(uid) {
     return `<div class="comment"><span class="time">${escapeHtml(new Date(commentTime(c)).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'}))}</span>
       <span id="comment-message-${i}" class="msg">${escapeHtml(c.message)}</span>
       <div class="comment-learning"><button type="button" class="learning-comment-button ${chosen?'chosen':''}" data-learncomment="${i}"
-        aria-describedby="comment-message-${i}" ${learningSampleBusy?'disabled':''}>${chosen?'学習指定を解除':'このコメントを学習'}</button>
+        aria-describedby="comment-message-${i}" ${learningSampleBusy || (!chosen && selectedKeys.size >= ABEMACommentLearning.limits(entitlement).selectedSamples)?'disabled':''}>${chosen?'学習指定を解除':'このコメントを学習'}</button>
       ${chosen?'<span class="learning-selected-badge">学習指定済み</span>':''}</div></div>`;
   }).join(''):'<p class="muted-text">分析時間内のコメントはありません。タグは継続して保存されています。</p>';
   container.scrollTop=scroll;
@@ -305,7 +544,9 @@ function renderDetail(uid) {
 function renderTimeline(){const cv=$('timeline'),ctx=cv.getContext('2d');const w=cv.width,h=cv.height;ctx.clearRect(0,0,w,h);const binCount=12,bins=Array(binCount).fill(0),anchor=analysisAnchor(),span=windowMinutes*60000,binMs=span/binCount;for(const c of comments){const age=anchor-commentTime(c);const idx=binCount-1-Math.floor(age/binMs);if(idx>=0&&idx<binCount)bins[idx]++;}const max=Math.max(1,...bins);ctx.fillStyle='#ccc';ctx.font='12px system-ui';for(let i=0;i<binCount;i++){const x=40+i*((w-60)/(binCount-1)),barH=(bins[i]/max)*(h-55);ctx.fillRect(x-12,h-28-barH,24,barH);ctx.fillText(String(bins[i]),x-7,h-34-barH);ctx.fillStyle='#777';const remaining=Math.round(windowMinutes-(i*(windowMinutes/(binCount-1))));const label=remaining>=60?`${(remaining/60).toFixed(remaining%60?1:0)}h`:`${remaining}m`;ctx.fillText(label,x-14,h-8);ctx.fillStyle='#ccc';}}
 function renderHistoryStatus(p){const el=$('historyStatus');if(!p){el.textContent='過去コメントを取得する場合は、ABEMAでコメント欄を表示した状態で「過去コメントを読み込む」を押してください。';$('cancelHistory').style.display='none';return;}const running=p.status==='running'||p.status==='starting';$('cancelHistory').style.display=running?'inline-block':'none';const oldest=p.oldestAt?` / 最古 ${new Date(p.oldestAt).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})}`:'';el.textContent=`${p.message||p.status}${oldest}`;}
 function renderCommentPanelOpenStatus(p){const el=$('commentPanelOpenStatus'),btn=$('openCommentPanelTest');if(!p){el.textContent='未テスト';btn.disabled=false;return;}const recent=Date.now()-Number(p.updatedAt||0)<15000;const busy=recent&&(p.status==='starting'||p.status==='clicking');btn.disabled=busy;const prefix=p.status==='success'?'成功: ':p.status==='error'?'失敗: ':'';el.textContent=prefix+(p.message||p.status||'');}
-function download(name,text,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);}
+// content is a string or an array of string parts; a Blob joins parts without first
+// building one large string (#34).
+function download(name,content,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(Array.isArray(content)?content:[content],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);}
 async function findAbemaTab(){const tabs=await chrome.tabs.query({url:'https://abema.tv/*'});if(!tabs.length)return null;return tabs.find(t=>t.active)||tabs[0];}
 $('saveAutoProgram').onclick=async()=>{
   const days=[...document.querySelectorAll('.autoProgramDay:checked')].map(cb=>Number(cb.value));
@@ -337,12 +578,45 @@ $('stopAutoProgram').onclick=async()=>{try{await chrome.runtime.sendMessage({sou
 
 $('openCommentPanelTest').onclick=async()=>{const id=Date.now();const tab=await findAbemaTab();if(!tab?.id){const p={status:'error',requestId:id,message:'ABEMAタブが見つかりません。ABEMAの視聴画面を開いてください。',updatedAt:id};await chrome.storage.local.set({commentPanelOpenStatus:p});renderCommentPanelOpenStatus(p);return;}const p={status:'starting',requestId:id,message:`ABEMAタブを検出しました: ${tab.title||'ABEMA'}`,updatedAt:id};await chrome.storage.local.set({commentPanelOpenStatus:p});renderCommentPanelOpenStatus(p);try{await chrome.tabs.sendMessage(tab.id,{source:'abema-comment-analyzer',type:'OPEN_COMMENT_PANEL_REQUEST',requestId:id});}catch(e){const err={status:'error',requestId:id,message:'ABEMAタブへ接続できません。拡張機能を更新後、ABEMAタブを再読み込みしてから再試行してください。',updatedAt:Date.now()};await chrome.storage.local.set({commentPanelOpenStatus:err});renderCommentPanelOpenStatus(err);}};
 $('exportTransfer').onclick=exportTransfer;$('importTransfer').onclick=()=>$('transferFile').click();$('transferFile').onchange=e=>importTransferFile(e.target.files?.[0]);
-$('saveModeration').onclick=async()=>{const settings={enabled:$('modEnabled').checked,emojiEnabled:$('emojiEnabled').checked,emojiCount:Math.min(100,Math.max(1,Math.round(Number($('emojiCount').value)||3))),emojiWindowSec:Math.min(86400,Math.max(1,Math.round(Number($('emojiWindowSec').value)||120))),rateEnabled:$('rateEnabled').checked,rateCount:Math.max(2,Number($('rateCount').value)||8),rateWindowSec:Math.max(1,Number($('rateWindowSec').value)||30),duplicateEnabled:$('duplicateEnabled').checked,duplicateCount:Math.max(2,Number($('duplicateCount').value)||3),duplicateWindowSec:Math.max(1,Number($('duplicateWindowSec').value)||60),ngEnabled:$('ngEnabled').checked,ngWords:lines($('ngWords').value),whitelistUsers:lines($('whitelistUsers').value),learningEnabled:$('learningEnabled').checked,learningMinComments:Math.max(2,Number($('learningMinComments').value)||5),learningMinMutedUsers:Math.max(1,Number($('learningMinMutedUsers').value)||3),learningMaxCommentsPerUser:40,learningCandidateThreshold:Math.max(0.01,Math.min(0.99,(Number($('learningCandidateThreshold').value)||25)/100)),learningSelectedMatchThreshold:Math.max(0.10,Math.min(1,(Number($('learningSelectedMatchThreshold').value)||70)/100)),learningAutoMute:$('learningAutoMute').checked,learningAutoMuteThreshold:Math.max(0.01,Math.min(1,(Number($('learningAutoMuteThreshold').value)||40)/100)),learningNormalPenalty:0.75};learningLastRun=0;await chrome.storage.local.set({moderationSettings:settings,learningRebuildRequest:Date.now()});$('moderationSaved').textContent='保存しました';renderLearningCandidates(settings,true);setTimeout(()=>$('moderationSaved').textContent='',1800);};
-$('applyWindow').onclick=async()=>{const raw=$('historyAnchor').value;const anchor=raw?Date.parse(raw+'+09:00'):null;if(raw&&!Number.isFinite(anchor)){$('historyRangeStatus').textContent='基準日時を確認してください。';return;}fixedHistoryAnchor=anchor;$('historyRangeStatus').textContent='';windowMinutes=currentWindowFromControls();await chrome.storage.local.set({analysisWindowMinutes:windowMinutes});syncControlsFromMinutes(windowMinutes);applyFilter();};
-$('showAllHistory').onclick=async()=>{fixedHistoryAnchor=null;$('historyAnchor').value='';windowMinutes=MAX_WINDOW_MINUTES;await chrome.storage.local.set({analysisWindowMinutes:windowMinutes});syncControlsFromMinutes(windowMinutes);$('historyRangeStatus').textContent='保存済みの最新コメントから30日間を表示します。';applyFilter();};
+$('saveModeration').onclick=async()=>{const settings={enabled:$('modEnabled').checked,emojiEnabled:$('emojiEnabled').checked,emojiCount:Math.min(100,Math.max(1,Math.round(Number($('emojiCount').value)||3))),emojiWindowSec:Math.min(86400,Math.max(1,Math.round(Number($('emojiWindowSec').value)||120))),rateEnabled:$('rateEnabled').checked,rateCount:Math.min(100000,Math.max(2,Number($('rateCount').value)||8)),rateWindowSec:Math.min(86400,Math.max(1,Number($('rateWindowSec').value)||30)),duplicateEnabled:$('duplicateEnabled').checked,duplicateCount:Math.min(100000,Math.max(2,Number($('duplicateCount').value)||3)),duplicateWindowSec:Math.min(86400,Math.max(1,Number($('duplicateWindowSec').value)||60)),ngEnabled:$('ngEnabled').checked,ngWords:lines($('ngWords').value),whitelistUsers:lines($('whitelistUsers').value),learningEnabled:$('learningEnabled').checked,learningMinComments:Math.min(100000,Math.max(2,Number($('learningMinComments').value)||5)),learningMinMutedUsers:Math.min(100000,Math.max(1,Number($('learningMinMutedUsers').value)||3)),learningMaxCommentsPerUser:40,learningCandidateThreshold:Math.max(0.01,Math.min(0.99,(Number($('learningCandidateThreshold').value)||25)/100)),learningSelectedMatchThreshold:Math.max(0.10,Math.min(1,(Number($('learningSelectedMatchThreshold').value)||70)/100)),learningAutoMute:$('learningAutoMute').checked,learningAutoMuteThreshold:Math.max(0.01,Math.min(1,(Number($('learningAutoMuteThreshold').value)||40)/100)),learningNormalPenalty:0.75};learningLastRun=0;await chrome.storage.local.set({moderationSettings:settings,learningRebuildRequest:Date.now()});renderModerationSettings(settings);$('moderationSaved').textContent='保存しました';renderLearningCandidates(settings,true);setTimeout(()=>$('moderationSaved').textContent='',1800);};
+$('applyWindow').onclick=async()=>{const raw=$('historyAnchor').value;const anchor=raw?Date.parse(raw+'+09:00'):null;if(raw&&!Number.isFinite(anchor)){$('historyRangeStatus').textContent='基準日時を確認してください。';return;}fixedHistoryAnchor=anchor;$('historyRangeStatus').textContent='';windowMinutes=currentWindowFromControls();await chrome.storage.local.set({analysisWindowMinutes:windowMinutes});syncControlsFromMinutes(windowMinutes);await reloadCommentRange();};
+$('showAllHistory').onclick=async()=>{fixedHistoryAnchor=null;$('historyAnchor').value='';windowMinutes=MAX_WINDOW_MINUTES;await chrome.storage.local.set({analysisWindowMinutes:windowMinutes});syncControlsFromMinutes(windowMinutes);$('historyRangeStatus').textContent='保存済みの最新コメントから30日間を表示します。';await reloadCommentRange();};
 $('loadHistory').onclick=async()=>{const id=Date.now();const tab=await findAbemaTab();if(!tab?.id){const p={status:'error',requestId:id,message:'ABEMAタブが見つかりません。ABEMAを開いてコメント欄を表示してください。',updatedAt:id};await chrome.storage.local.set({historyLoadProgress:p});renderHistoryStatus(p);return;}historyTargetTabId=tab.id;const p={status:'starting',requestId:id,message:`ABEMAタブを検出しました。取得開始: ${tab.title||'ABEMA'}`,updatedAt:id};await chrome.storage.local.set({historyLoadProgress:p});renderHistoryStatus(p);try{await chrome.tabs.sendMessage(tab.id,{source:'abema-comment-analyzer',type:'LOAD_HISTORY_REQUEST',requestId:id});}catch(e){const err={status:'error',requestId:id,message:'ABEMAタブへ接続できません。ABEMAタブを再読み込みしてから再試行してください。',updatedAt:Date.now()};await chrome.storage.local.set({historyLoadProgress:err});renderHistoryStatus(err);}};
 $('cancelHistory').onclick=async()=>{if(!historyTargetTabId){const tab=await findAbemaTab();historyTargetTabId=tab?.id||null;}if(historyTargetTabId)try{await chrome.tabs.sendMessage(historyTargetTabId,{source:'abema-comment-analyzer',type:'CANCEL_HISTORY_REQUEST',requestId:Date.now()});}catch(_){};};
-$('refresh').onclick=()=>load();$('userSearch').oninput=()=>{userLimit=200;renderUsers(groups());};$('exportJson').onclick=()=>download('abema-comments.json',JSON.stringify(comments.map(c=>({...c,userTags:[...ABEMAUserTags.get(userTags,String(c.userId))]})),null,2),'application/json');$('exportCsv').onclick=()=>{const q=s=>`"${String(s??'').replaceAll('"','""')}"`;download('abema-comments.csv',['time,userId,message,pageTitle,userTags',...comments.map(c=>[new Date(commentTime(c)).toISOString(),c.userId,c.message,c.pageTitle,JSON.stringify(ABEMAUserTags.get(userTags,String(c.userId)))].map(q).join(','))].join('\n'),'text/csv');};chrome.storage.onChanged.addListener((c,a)=>{if(a!=='local')return;if(c.learningMemory||c.learningSelectedSamples)learningLastRun=0;if(c.comments||c.mutedUsers||c.learningAutoMutedUsers||c.autoMuteLog||c.userTags||c.learningMemory||c.learningSelectedSamples||c.autoTagSettings)load(false);if(c.moderationSettings)load(true);if(c.backgroundCaptureStatus)renderBackgroundCapture(c.backgroundCaptureStatus.newValue);if(c.autoProgramSettings)renderAutoProgramSettings(c.autoProgramSettings.newValue);if(c.autoProgramStatus)renderAutoProgramStatus(c.autoProgramStatus.newValue);if(c.historyLoadProgress)renderHistoryStatus(c.historyLoadProgress.newValue);if(c.commentPanelOpenStatus)renderCommentPanelOpenStatus(c.commentPanelOpenStatus.newValue);});
+let commentRefreshTimer=null,commentRefreshRunning=false,commentRefreshPending=false;
+function scheduleCommentRefresh(){
+  commentRefreshPending=true;
+  if(commentRefreshTimer!==null||commentRefreshRunning)return;
+  commentRefreshTimer=setTimeout(async()=>{
+    commentRefreshTimer=null;
+    if(!commentRefreshPending)return;
+    commentRefreshPending=false;
+    commentRefreshRunning=true;
+    try{await refreshCommentView();}catch(error){console.warn('[ABEMA] 分析画面の更新に失敗しました:',error);}
+    finally{commentRefreshRunning=false;if(commentRefreshPending)scheduleCommentRefresh();}
+  },2000);
+}
+// New comments only change the comment view: read them and redraw, without reloading
+// settings or touching the controls the user may be editing.
+async function refreshCommentView(){await refreshStoredComments();redrawUnlessSelecting();
+  // New comments can make new learned-mute candidates (review on #41): ask again when
+  // the 10-second interval has passed, with the settings of the last full load.
+  if(lastLearningSettings!==undefined)renderLearningCandidates(lastLearningSettings,false,false);}
+// A redraw replaces the lists, which drops a text selection the user is making or
+// about to copy. Hold automatic redraws while text in the page is selected, and redraw
+// once the selection is gone.
+let redrawHeld=false;
+function textSelectedInPage(){const sel=document.getSelection();return !!(sel&&sel.rangeCount&&!sel.isCollapsed&&String(sel).trim()&&document.querySelector('main')?.contains(sel.anchorNode));}
+function redrawUnlessSelecting(){if(textSelectedInPage()){redrawHeld=true;return;}redrawHeld=false;applyFilter();}
+function releaseHeldDraws(){if(textSelectedInPage())return;if(redrawHeld)redrawUnlessSelecting();if(learningDrawHeld)paintLearningCandidates({...DEFAULT_MODERATION,...(lastLearningSettings||{})});}
+document.addEventListener('selectionchange',releaseHeldDraws);
+$('refresh').onclick=()=>{document.getSelection()?.removeAllRanges();load();};$('userSearch').oninput=()=>{userLimit=200;renderUsers(groups());};$('exportJson').onclick=()=>download('abema-comments.json',jsonArrayParts(comments,c=>({...c,userTags:[...ABEMAUserTags.get(userTags,String(c.userId))]})),'application/json');$('exportCsv').onclick=()=>{
+  const values=comments.map(c=>[
+    new Date(commentTime(c)).toISOString(),c.userId,c.message,c.pageTitle,
+    JSON.stringify(ABEMAUserTags.get(userTags,String(c.userId)))
+  ]);
+  download('abema-comments.csv',ABEMACsvExport.parts(values),'text/csv;charset=utf-8');
+};chrome.storage.onChanged.addListener((c,a)=>{if(a!=='local')return;if(c.entitlement||c.learningMemoryRevision||c.learningSelectedSamples||c.mutedUsers||c.learningAutoMutedUsers||c.moderationSettings||c.lastTransferImportAt){learningInputVersion++;clearLearningPreview();}const revision=c[ABEMACommentStore.REVISION_KEY]?.newValue;if(revision){if(revision.kind==='reset'){commentsResetVersion++;load(false);}else scheduleCommentRefresh();}if(c.lastTransferImportAt||c.entitlement||c.mutedUsers||c.learningAutoMutedUsers||c.autoMuteLog||c.userTags||c.learningMemoryRevision||c.learningSelectedSamples||c.autoTagSettings||c.analysisWindowMinutes)load(false);if(c.moderationSettings)load(true);if(c.backgroundCaptureStatus)renderBackgroundCapture(c.backgroundCaptureStatus.newValue);if(c.autoProgramSettings)renderAutoProgramSettings(c.autoProgramSettings.newValue);if(c.autoProgramStatus)renderAutoProgramStatus(c.autoProgramStatus.newValue);if(c.historyLoadProgress)renderHistoryStatus(c.historyLoadProgress.newValue);if(c.commentPanelOpenStatus)renderCommentPanelOpenStatus(c.commentPanelOpenStatus.newValue);});
 
 let userTags = {};
 let tagEditorUser = null;
@@ -486,6 +760,101 @@ $('openTagUser').onsubmit = event => {
   } catch (error) { $('tagLookupStatus').textContent = error.message || String(error); }
 };
 
+let tagMergePending = null, tagMergeBusy = false, tagMergeReadRevision = 0;
+
+function setTagMergeStatus(message, error = false) {
+  $('tagMergeStatus').textContent = message;
+  $('tagMergeStatus').classList.toggle('error-text', error);
+}
+
+function renderTagMergePreview(result, saved = false) {
+  const s = result.summary;
+  $('tagMergeReport').hidden = false;
+  $('tagMergeSummary').textContent = `${saved ? '追加結果' : '追加予定'}: ${s.addedUsers}人に${s.addedTags}個のタグ。対象${s.requestedUsers}人、登録済み${s.existingTags}個、自動タグ除外の解除${s.clearedExclusions}個、上限で追加できないユーザー${s.skipped.length}人。`;
+  $('tagMergeCounts').replaceChildren(...s.tagCounts.map(({ tag, count }) => {
+    const row = document.createElement('tr');
+    for (const value of [tag, `${count}人`]) {
+      const cell = document.createElement('td'); cell.textContent = value; row.append(cell);
+    }
+    return row;
+  }));
+  $('tagMergeSkipped').hidden = s.skipped.length === 0;
+  $('tagMergeSkippedList').replaceChildren(...s.skipped.map(({ userId, tags }) => {
+    const item = document.createElement('li'); item.textContent = `${userId}: ${tags.join(', ')}`; return item;
+  }));
+  $('tagMergeConfirmControls').hidden = saved;
+  $('confirmTagMerge').disabled = !result.changed;
+}
+
+async function readTagMergePreview(input) {
+  const data = await chrome.storage.local.get(['userTags', 'autoTagExclusions', 'storageSchemaVersion']);
+  if (Number(data.storageSchemaVersion) > STORAGE_SCHEMA_VERSION) throw new Error('新しい保存形式です。拡張機能を更新してください。');
+  return ABEMATagMerge.preview(input, data.userTags, data.autoTagExclusions);
+}
+
+async function importTagMergeFile(file) {
+  if (!file || tagMergeBusy) return;
+  const revision = ++tagMergeReadRevision;
+  tagMergePending = null;
+  $('tagMergeReport').hidden = true;
+  $('tagMergeFile').value = '';
+  setTagMergeStatus('ファイルを確認しています。');
+  try {
+    const input = ABEMATagMerge.parse(JSON.parse(await file.text()));
+    const result = await readTagMergePreview(input);
+    if (revision !== tagMergeReadRevision) return;
+    tagMergePending = { input, snapshot: result.snapshot, changed: result.changed };
+    renderTagMergePreview(result);
+    setTagMergeStatus(result.changed ? '追加内容を確認して「確認して追加する」を押してください。' : '追加・除外解除できる変更はありません。結果を確認してください。');
+  } catch (error) {
+    if (revision === tagMergeReadRevision) setTagMergeStatus(`読み込みに失敗しました: ${error.message || error}`, true);
+  }
+}
+
+async function confirmTagMerge() {
+  if (!tagMergePending?.changed || tagMergeBusy) return;
+  tagMergeBusy = true;
+  for (const id of ['importTagMerge', 'confirmTagMerge', 'cancelTagMerge']) $(id).disabled = true;
+  try {
+    const outcome = await withUserTagsLock(async () => {
+      const result = await readTagMergePreview(tagMergePending.input);
+      if (result.snapshot !== tagMergePending.snapshot) return { result, reconfirm: true };
+      if (result.changed) await chrome.storage.local.set({ userTags: result.userTags, autoTagExclusions: result.autoTagExclusions });
+      return { result, reconfirm: false };
+    });
+    if (outcome.reconfirm) {
+      tagMergePending.snapshot = outcome.result.snapshot;
+      tagMergePending.changed = outcome.result.changed;
+      renderTagMergePreview(outcome.result);
+      setTagMergeStatus('対象ユーザーの保存内容が変わりました。更新された追加内容を確認し、もう一度「確認して追加する」を押してください。');
+    } else {
+      tagMergePending = null;
+      renderTagMergePreview(outcome.result, true);
+      setTagMergeStatus(`追加完了: ${outcome.result.summary.addedUsers}人に${outcome.result.summary.addedTags}個のタグを追加しました。`);
+    }
+  } catch (error) {
+    setTagMergeStatus(`追加に失敗しました: ${error.message || error}`, true);
+  } finally {
+    tagMergeBusy = false;
+    $('importTagMerge').disabled = false;
+    $('cancelTagMerge').disabled = false;
+    // A no-change preview stays disabled; a failed save remains retryable.
+    $('confirmTagMerge').disabled = !tagMergePending?.changed;
+  }
+}
+
+$('importTagMerge').onclick = () => $('tagMergeFile').click();
+$('tagMergeFile').onchange = event => importTagMergeFile(event.target.files?.[0]);
+$('confirmTagMerge').onclick = confirmTagMerge;
+$('cancelTagMerge').onclick = () => {
+  if (tagMergeBusy) return;
+  tagMergeReadRevision++;
+  tagMergePending = null;
+  $('tagMergeReport').hidden = true;
+  setTagMergeStatus('一括追加を中止しました。');
+};
+
 function renderBackgroundCapture(status){if(!status){$('backgroundCaptureStatus').textContent='バックグラウンド接続の確認待ちです。';return;}const when=new Date(status.updatedAt).toLocaleTimeString('ja-JP',{timeZone:'Asia/Tokyo'});$('backgroundCaptureStatus').textContent=status.enabled?`バックグラウンド: 接続 ${status.connected}/${status.tabs}タブ / 自動休止を抑制 ${status.protectedTabs}タブ / 保存待ち ${status.pending}件 / 確認 ${when}${status.discarded?' / 休止済みタブは再読み込みが必要です。':''}${status.connected<status.tabs?' / 未接続のABEMAタブを再読み込みしてください。':''}`:'コメント記録は停止中です。';}
 
-(async()=>{await ensureStorageSchema();await ABEMAAutoUserTags.start();await load();})().catch(error=>setTransferStatus(`読み込みに失敗しました: ${error.message||error}`,true));
+// Exposed so tests (and other scripts) can wait for the first render.
+globalThis.ABEMADashboardReady=(async()=>{await ABEMACommentStore.ready();await ensureStorageSchema();await ABEMAAutoUserTags.start();await load();})().catch(error=>setTransferStatus(`読み込みに失敗しました: ${error.message||error}`,true));

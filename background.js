@@ -1,4 +1,5 @@
-importScripts('user-tags.js', 'comment-tools.js', 'auto-user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'background-capture.js');
+importScripts('comment-store.js', 'learning-memory-store.js', 'user-tags.js', 'comment-tools.js', 'auto-user-tags.js', 'learning-model.js', 'learning-preview.js', 'moderation-store.js', 'auto-program-schedules.js', 'background-capture.js');
+ABEMACommentStore.ready().catch(error => console.warn('[ABEMA] Comment store migration failed:', error));
 ABEMAAutoUserTags.start().catch(error => console.warn('[ABEMA] Auto tags startup failed:', error));
 const SOURCE = 'abema-comment-analyzer';
 const ALARM_NAME = 'auto-program-watch';
@@ -12,21 +13,14 @@ let autoProgramRevision = 0;
 async function appendCapturedComments(batch) {
   if (!Array.isArray(batch) || batch.some(c => !c || typeof c !== 'object' ||
       typeof c.message !== 'string' || !c.userId)) throw new Error('Invalid comment batch');
-  // Content scripts on different tabs must not perform independent read/modify/write cycles.
-  // This extension-origin lock is also used by backup restore and history deletion.
-  return navigator.locks.request('abema-comment-history', async () => {
-    const data = await chrome.storage.local.get(['comments', 'captureEnabled']);
-    if (data.captureEnabled === false) return { ok: true, skipped: true };
-    const now = Date.now(), byId = new Map();
-    for (const c of (Array.isArray(data.comments) ? data.comments : []).concat(batch)) {
-      const key = String(c.id || `${c.userId}:${c.createdAtMs || c.observedAt}:${c.message}`);
-      byId.set(key, c);
-    }
-    const comments = [...byId.values()]
-      .filter(c => now - Number(c.observedAt || c.createdAtMs || now) <= 30 * 24 * 60 * 60 * 1000)
-      .sort((a, b) => Number(a.createdAtMs || a.observedAt) - Number(b.createdAtMs || b.observedAt))
-      .slice(-100000);
-    await chrome.storage.local.set({ comments, lastCommentAt: now });
+  // Only the new records are written (IndexedDB, keyed like the old de-duplication).
+  // Nothing is pruned automatically. ready() moves a pre-v0.13.4 array first.
+  await ABEMACommentStore.ready();
+  // Restore and history deletion use the same lock, so a save cannot land between them.
+  return navigator.locks.request(ABEMACommentStore.HISTORY_LOCK, async () => {
+    const data = await chrome.storage.local.get('captureEnabled');
+    if (data.captureEnabled !== true) return { ok: true, skipped: true };
+    await ABEMACommentStore.append(batch, { extra: { lastCommentAt: Date.now() } });
     return { ok: true };
   });
 }
@@ -45,11 +39,23 @@ function tickAutoProgram(options = {}) {
   });
 }
 
-function applyAutoProgramSettings() {
+function applyAutoProgramSettings({ capturePreference, resetCompleted = true } = {}) {
   const revision = ++autoProgramRevision;
   return queueAutoProgram(async () => {
+    // A confirmed backup replaces the user's recording preference even while an
+    // automatic session temporarily controls captureEnabled. Preserve this change
+    // before an old session ends or a newer queued settings update takes over.
+    if (typeof capturePreference?.enabled === 'boolean') {
+      const { autoProgramSession } = await chrome.storage.local.get('autoProgramSession');
+      if (autoProgramSession) await chrome.storage.local.set({ autoProgramSession: {
+        ...autoProgramSession, previousCaptureHadValue: true,
+        previousCaptureEnabled: capturePreference.enabled
+      } });
+    }
     if (revision !== autoProgramRevision) return;
-    await chrome.storage.local.remove(['autoProgramLastCompletedWindowKey', 'autoProgramCompletedWindowKeys']);
+    if (resetCompleted) {
+      await chrome.storage.local.remove(['autoProgramLastCompletedWindowKey', 'autoProgramCompletedWindowKeys']);
+    }
     if (revision === autoProgramRevision) return runAutoProgramTick({}, revision);
   });
 }
@@ -69,6 +75,32 @@ function stopAutoProgram() {
       await completeWindows(ABEMAAutoPrograms.windows(new Date(), settings).map(program => program.windowKey));
       await setStatus('stopped', { message: '実行中の自動記録はありません。' });
     }
+  });
+}
+
+
+function setManualCapture(enabled) {
+  if (typeof enabled !== 'boolean') return Promise.reject(new Error('記録設定が正しくありません。'));
+  // Invalidate any pending detection before it can undo a manual choice.
+  autoProgramRevision += 1;
+  return queueAutoProgram(async () => {
+    const settings = await getSettings();
+    const { autoProgramSession } = await chrome.storage.local.get('autoProgramSession');
+    const keys = ABEMAAutoPrograms.windows(new Date(), settings).map(program => program.windowKey);
+    const message = enabled ? '手動でコメント記録を開始しました。' : '手動でコメント記録を停止しました。';
+    if (autoProgramSession) {
+      // Manual control takes over the open page; leave it available for viewing.
+      await finishSession(settings, {
+        ...autoProgramSession, ownedTab: false,
+        previousCaptureHadValue: true, previousCaptureEnabled: enabled,
+        windowKeys: [...new Set([...sessionWindowKeys(autoProgramSession), ...keys])]
+      }, message, true);
+    } else {
+      await completeWindows(keys);
+      await setStatus('stopped', { message });
+    }
+    await chrome.storage.local.set({ captureEnabled: enabled });
+    return { ok: true, enabled };
   });
 }
 
@@ -445,6 +477,17 @@ async function setupAlarm() {
 
 chrome.runtime.onInstalled.addListener((details) => {
   (async () => {
+    // Treat a missing capture flag as OFF at runtime, including during install.
+    // On upgrade, migrate the old implicit-ON default so existing users keep
+    // their previous recording preference without needing to opt in again.
+    if (details?.reason === 'install' || details?.reason === 'update') {
+      const { captureEnabled } = await chrome.storage.local.get('captureEnabled');
+      if (typeof captureEnabled !== 'boolean') {
+        await chrome.storage.local.set({
+          captureEnabled: details.reason === 'update'
+        });
+      }
+    }
     await setupAlarm();
     if (details?.reason === 'update' && details.previousVersion === '0.7.0') {
       await chrome.storage.local.remove('autoProgramLastCompletedWindowKey');
@@ -463,13 +506,32 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes.autoProgramSettings) {
-    applyAutoProgramSettings().catch(() => {});
+  if (area === 'local' && (changes.autoProgramSettings || changes.lastTransferCapturePreference)) {
+    applyAutoProgramSettings({
+      capturePreference: changes.lastTransferCapturePreference?.newValue,
+      resetCompleted: !!changes.autoProgramSettings
+    }).catch(() => {});
   }
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || message.source !== SOURCE) return;
+  if (message.type === 'SET_CAPTURE_ENABLED') {
+    setManualCapture(message.enabled).then(sendResponse)
+      .catch(error => sendResponse({ ok: false, error: String(error.message || error) }));
+    return true;
+  }
+  // The dashboard asks for learned-mute candidates; no mute is applied here (#34).
+  if (message.type === 'PREVIEW_LEARNING_CANDIDATES') {
+    ABEMALearningPreview.preview(message.moderation, { force: message.force === true }).then(sendResponse)
+      .catch(error => sendResponse({ ok: false, error: String(error.message || error) }));
+    return true;
+  }
+  if (message.type === 'RUN_LEARNING_ANALYSIS') {
+    runLearningAnalysis(message.moderation, String(message.pageTitle || '')).then(sendResponse)
+      .catch(error => sendResponse({ ok: false, error: String(error.message || error) }));
+    return true;
+  }
   if (message.type === 'APPEND_CAPTURED_COMMENTS') {
     appendCapturedComments(message.comments).then(sendResponse)
       .catch(error => sendResponse({ ok: false, error: String(error.message || error) }));
@@ -514,19 +576,99 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 setupAlarm();
 
 // A single writer serializes learning-memory updates across tabs and dashboards.
+// The memory keeps comments of muted users only, so only those are read (user index).
 let learningMemoryQueue = Promise.resolve();
 function refreshLearningMemory() {
-  learningMemoryQueue = learningMemoryQueue.catch(() => {}).then(() => navigator.locks.request('abema-learning-memory', async () => {
-    const d = await chrome.storage.local.get(['learningMemory', 'comments', 'mutedUsers', 'learningAutoMutedUsers', 'moderationSettings']);
+  learningMemoryQueue = learningMemoryQueue.catch(() => {}).then(() => ABEMALearningMemoryStore.withLock(async store => {
+    const d = await chrome.storage.local.get(['mutedUsers', 'learningAutoMutedUsers', 'moderationSettings', 'entitlement']);
     const cfg = d.moderationSettings || {};
-    const memory = ABEMACommentLearning.updateMemory(d.learningMemory,
-      cfg.learningEnabled ? d.comments : [], d.mutedUsers,
-      [...(d.learningAutoMutedUsers || []), ...(cfg.whitelistUsers || [])]);
-    if (JSON.stringify(memory) !== JSON.stringify(d.learningMemory)) await chrome.storage.local.set({ learningMemory: memory });
+    const excluded = [...(d.learningAutoMutedUsers || []), ...(cfg.whitelistUsers || [])].map(String);
+    const sources = (d.mutedUsers || []).map(String).filter(id => !excluded.includes(id));
+    const comments = cfg.learningEnabled ? await ABEMACommentStore.getByUsers(sources) : [];
+    const previous = await store.read();
+    const memory = ABEMACommentLearning.updateMemory(previous, comments, d.mutedUsers, excluded, Date.now(), {entitlement:d.entitlement});
+    if (JSON.stringify(memory) !== JSON.stringify(previous)) await store.write(memory);
   }));
   learningMemoryQueue.catch(error => console.warn('[ABEMA] Learning memory save failed:', error));
+  return learningMemoryQueue;
 }
+// Comment saves arrive every few seconds; coalesce memory rebuilds for those (#27),
+// but react immediately to mute/settings/import changes and to restore/clear.
+const refreshLearningMemorySoon = ABEMACommentTools.coalesce(refreshLearningMemory, { delayMs: 30000, maxWaitMs: 120000 });
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && ['comments', 'mutedUsers', 'learningAutoMutedUsers', 'moderationSettings', 'lastTransferImportAt'].some(key => changes[key])) refreshLearningMemory();
+  if (area !== 'local') return;
+  const revision = changes[ABEMACommentStore.REVISION_KEY]?.newValue;
+  if (['mutedUsers', 'learningAutoMutedUsers', 'moderationSettings', 'lastTransferImportAt', 'entitlement'].some(key => changes[key]) ||
+      revision?.kind === 'reset') refreshLearningMemory();
+  else if (revision) refreshLearningMemorySoon();
 });
 refreshLearningMemory();
+
+// Learned-mute analysis used to run in every ABEMA tab on the whole stored history.
+// Content scripts cannot read the extension's IndexedDB, and one run in the worker on
+// the analysis window is cheaper than one per tab. Tabs ask; runs are single-flight.
+let learningAnalysisRun = null, learningAnalysisAt = 0, learningAnalysisLast = null;
+let limitVersion = 0, runningLimitVersion = 0;
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && (changes.entitlement || changes.learningMemoryRevision)) { limitVersion++; learningAnalysisLast = null; }
+});
+// Candidates shown on the dashboard must follow mutes, exclusions, examples and limits.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && ['mutedUsers', 'learningAutoMutedUsers', 'learningMemoryRevision', 'learningSelectedSamples',
+    'entitlement', 'moderationSettings', 'lastTransferImportAt'].some(key => changes[key])) globalThis.ABEMALearningPreview?.invalidate();
+});
+const LEARNING_ANALYSIS_MIN_INTERVAL_MS = 10000;
+function runLearningAnalysis(moderation, pageTitle) {
+  if (learningAnalysisRun) {
+    if (runningLimitVersion === limitVersion) return learningAnalysisRun;
+    return learningAnalysisRun.catch(() => {}).then(() => runLearningAnalysis(moderation, pageTitle));
+  }
+  // Several tabs ask after their saves; one run per 10 s answers all of them.
+  if (learningAnalysisLast && Date.now() - learningAnalysisAt < LEARNING_ANALYSIS_MIN_INTERVAL_MS) return Promise.resolve(learningAnalysisLast);
+  runningLimitVersion = limitVersion;
+  learningAnalysisRun = (async () => {
+    const settings = moderation && typeof moderation === 'object' ? moderation : {};
+    if (!settings.learningEnabled) return { ok: true, skipped: true };
+    const [comments, data] = await Promise.all([
+      ABEMACommentStore.getRecent(),
+      ABEMALearningMemoryStore.withLock(async store => ({
+        ...await chrome.storage.local.get(['mutedUsers', 'learningAutoMutedUsers', 'learningSelectedSamples', 'entitlement']),
+        learningMemory: await store.read()
+      }))
+    ]);
+    const learnedAuto = (data.learningAutoMutedUsers || []).map(String);
+    const result = ABEMACommentLearning.analyze(comments, (data.mutedUsers || []).map(String), settings.whitelistUsers || [],
+      { ...settings, entitlement: data.entitlement, learningMemory: data.learningMemory, learningSelectedSamples: data.learningSelectedSamples,
+        learningTrainingExcludedUsers: learnedAuto });
+    const learningStatus = {
+      ready: !!result.ready, reason: result.reason || '',
+      trainingUsers: result.trainingUsers || 0, normalUsers: result.normalUsers || 0,
+      analyzedUsers: result.analyzedUsers || 0, candidateCount: result.candidates?.length || 0,
+      mode: result.mode || 'muted-users', selectedSamples: result.selectedSamples || 0, updatedAt: Date.now()
+    };
+    let muted = 0;
+    if (result.ready && settings.learningAutoMute) {
+      const threshold = Math.max(Number(settings.learningCandidateThreshold || 0.25), Number(settings.learningAutoMuteThreshold || 0.40));
+      const entries = (result.candidates || []).filter(candidate => candidate.score >= threshold).map(candidate => ({
+        userId: candidate.userId, learned: true,
+        reason: `学習型ミュート 類似度 ${(candidate.score * 100).toFixed(1)}%`,
+        message: (candidate.sample || []).join(' / '), commentAt: Date.now(),
+        pageTitle, patterns: candidate.patterns || [],
+        ...(candidate.evidence ? { evidence: candidate.evidence, source: candidate.source } : {})
+      }));
+      if (entries.length) {
+        const saved = await ABEMAModerationStore.apply({ source: SOURCE, type: 'APPLY_AUTO_MUTE', entries,
+          trainingUserLimit: ABEMACommentLearning.limits(data.entitlement).trainingUsers });
+        if (!saved?.ok) throw new Error(saved?.error || '学習型ミュートの保存に失敗しました');
+        muted = saved.count || 0;
+      }
+    }
+    if (runningLimitVersion !== limitVersion) return {ok:true, skipped:true};
+    await chrome.storage.local.set({ learningStatus });
+    if (runningLimitVersion !== limitVersion) return {ok:true, skipped:true};
+    learningAnalysisAt = Date.now();
+    return (learningAnalysisLast = { ok: true, ready: learningStatus.ready, candidates: learningStatus.candidateCount, muted });
+  })();
+  learningAnalysisRun.finally(() => { learningAnalysisRun = null; }).catch(() => {});
+  return learningAnalysisRun;
+}

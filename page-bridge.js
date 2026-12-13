@@ -4,8 +4,13 @@
   const elementUsers = new Map();
   const hiddenByExtension = new Map();
   let mutedUsers = new Set();
+  // Comment observation starts only after recording opt-in or when a stored
+  // mute list explicitly requires local, display-only filtering.
+  let captureAllowed = false;
+  let started = false;
   let observer = null;
   let scanTimer = null;
+  let scanInterval = null;
   let historyLoading = false;
   let historyCancelled = false;
   let oldestSeenAt = Infinity;
@@ -32,6 +37,7 @@
   }
 
   function emitComment(comment) {
+    if (!captureAllowed) return false;
     const key = commentKey(comment);
     if (seen.has(key)) return false;
     seen.add(key);
@@ -71,11 +77,16 @@
   }
 
   function bindVisibleElement(comment, root) {
+    // No need to retain per-element user identity unless there is an active
+    // mute list. Recording and muting can be enabled independently.
+    if (!mutedUsers.has(String(comment.userId))) return;
     const message = comment.message.trim();
     if (!message) return;
     const candidates = [];
+    // Prefer an individual comment row over its parent list. Hiding the parent
+    // can accidentally hide unrelated users' comments alongside a muted one.
+    root?.querySelectorAll?.('li, [role="listitem"]').forEach(el => candidates.push(el));
     if (root instanceof HTMLElement) candidates.push(root);
-    root?.querySelectorAll?.('li, [role="listitem"]').forEach((el) => candidates.push(el));
     for (const element of candidates.slice(0, 120)) {
       const text = getText(element);
       if (!text || text.length > message.length + 160 || !text.includes(message)) continue;
@@ -133,13 +144,13 @@
   }
 
   function inspect(root) {
-    if (!(root instanceof Element)) return 0;
+    if ((!captureAllowed && !mutedUsers.size) || !(root instanceof Element)) return 0;
     const comments = commentsFromReactNode(root);
     if (!comments.length) return 0;
     let added = 0;
     for (const comment of comments) {
-      if (emitComment(comment)) added++;
-      bindVisibleElement(comment, root.parentElement || root);
+      if (captureAllowed && emitComment(comment)) added++;
+      if (mutedUsers.size) bindVisibleElement(comment, root.parentElement || root);
     }
     return added;
   }
@@ -172,6 +183,7 @@
   }
 
   function scanVisibleComments() {
+    if (!captureAllowed && !mutedUsers.size) return 0;
     const candidates = document.querySelectorAll('li, [role="listitem"], [class*="comment" i]');
     const start = Math.max(0, candidates.length - 120);
     let added = 0;
@@ -180,7 +192,7 @@
   }
 
   function scheduleScan() {
-    if (scanTimer) return;
+    if ((!captureAllowed && !mutedUsers.size) || scanTimer) return;
     scanTimer = setTimeout(() => {
       scanTimer = null;
       scanVisibleComments();
@@ -333,7 +345,7 @@
   function findVisibleLaterDialogButton() {
     const candidates = [];
     for (const button of document.querySelectorAll('button')) {
-      if (!(button instanceof HTMLButtonElement) || button.disabled || !isElementVisible(button)) continue;
+      if (!(button instanceof HTMLButtonElement) || !isElementVisible(button)) continue;
       const labels = [
         getText(button),
         button.getAttribute('aria-label') || '',
@@ -358,6 +370,7 @@
     const candidate = findVisibleLaterDialogButton();
     if (!candidate) return false;
     const { button, modal } = candidate;
+    if (button.disabled) return false;
     try {
       button.click();
     } catch (_) {
@@ -401,119 +414,83 @@
   }
 
   async function runOpenCommentPanel(requestId) {
-    emitCommentPanelStatus({
-      status: 'starting',
-      requestId,
-      message: 'コメント欄を確認しています…'
-    });
+    emitCommentPanelStatus({ status: 'starting', requestId, message: 'コメント欄を確認しています…' });
+    let dismissedLaterDialog = false;
+    let lastButton = null;
+    let clicked = false;
+    let retryAfterDialog = false;
 
-    let dismissedLaterDialog = await dismissBlockingLaterDialog();
-    if (dismissedLaterDialog) await wait(250);
-
-    if (isCommentPanelOpen()) {
-      scanVisibleComments();
-      emitCommentPanelStatus({
-        status: 'success',
-        requestId,
-        alreadyOpen: true,
-        dismissedLaterDialog,
-        message: dismissedLaterDialog ? '「後で」の案内を閉じました。コメント欄はすでに開いています。' : 'コメント欄はすでに開いています。'
-      });
-      return;
-    }
-
-    let candidate = null;
-    for (let attempt = 1; attempt <= 8; attempt++) {
-      if (attempt > 1 && await dismissBlockingLaterDialog()) {
-        dismissedLaterDialog = true;
-        await wait(250);
+    // Never click through a visible dialog. Recheck late-rendered and disabled controls.
+    for (let attempt = 1; attempt <= 12; attempt++) {
+      const blocking = findVisibleLaterDialogButton();
+      if (blocking) {
+        const dismissed = await dismissBlockingLaterDialog();
+        if (dismissed) {
+          dismissedLaterDialog = true;
+          await wait(250);
+        } else {
+          await wait(600);
+          continue;
+        }
+      }
+      if (isCommentPanelOpen()) {
+        scanVisibleComments();
+        emitCommentPanelStatus({ status: 'success', requestId, alreadyOpen: !clicked, dismissedLaterDialog,
+          message: dismissedLaterDialog ? '「後で」の案内を閉じて、コメント欄を確認しました。' : 'コメント欄はすでに開いています。' });
+        return;
       }
       revealPlayerControls();
       await wait(attempt === 1 ? 350 : 600);
-      candidate = findCommentOpenButton();
-      if (candidate) break;
-    }
-
-    if (!candidate) {
-      emitCommentPanelStatus({
-        status: 'error',
-        requestId,
-        message: 'コメント欄を開くボタンを見つけられませんでした。ABEMAの視聴画面を開いた状態で再試行してください。'
-      });
-      return;
-    }
-
-    const { button } = candidate;
-    const descriptor = describeCommentButton(button);
-    if (button.disabled) {
-      emitCommentPanelStatus({
-        status: 'error',
-        requestId,
-        button: descriptor,
-        message: 'コメントボタンは見つかりましたが、現在は無効になっています。'
-      });
-      return;
-    }
-
-    if (isCommentPanelOpen(button)) {
-      scanVisibleComments();
-      emitCommentPanelStatus({
-        status: 'success',
-        requestId,
-        alreadyOpen: true,
-        button: descriptor,
-        dismissedLaterDialog,
-        message: 'コメント欄はすでに開いています。'
-      });
-      return;
-    }
-
-    emitCommentPanelStatus({
-      status: 'clicking',
-      requestId,
-      button: descriptor,
-      message: 'コメントボタンを検出しました。開いています…'
-    });
-
-    try {
-      button.click();
-    } catch (error) {
-      emitCommentPanelStatus({
-        status: 'error',
-        requestId,
-        button: descriptor,
-        message: `コメントボタンのクリックに失敗しました: ${String(error?.message || error)}`
-      });
-      return;
-    }
-
-    for (let check = 1; check <= 12; check++) {
-      await wait(350);
-      scanVisibleComments();
+      // The page can insert the prompt while controls are being revealed.
+      if (findVisibleLaterDialogButton()) continue;
+      const candidate = findCommentOpenButton();
+      if (!candidate || candidate.button.disabled || !candidate.button.isConnected) continue;
+      const button = candidate.button;
+      lastButton = describeCommentButton(button);
       if (isCommentPanelOpen(button)) {
-        emitCommentPanelStatus({
-          status: 'success',
-          requestId,
-          alreadyOpen: false,
-          button: descriptor,
-          dismissedLaterDialog,
-          message: dismissedLaterDialog ? '「後で」の案内を閉じて、コメント欄を自動で開けました。' : 'コメント欄を自動で開けました。'
-        });
+        scanVisibleComments();
+        emitCommentPanelStatus({ status: 'success', requestId, alreadyOpen: true, button: lastButton, dismissedLaterDialog,
+          message: 'コメント欄はすでに開いています。' });
         return;
       }
+      emitCommentPanelStatus({ status: 'clicking', requestId, button: lastButton, message: 'コメント欄を開いています…' });
+      button.click();
+      clicked = true;
+      let dismissedAfterClick = false;
+      // Give an asynchronous open time to finish. A blind second click can close it.
+      for (let check = 0; check < 12; check++) {
+        await wait(350);
+        if (findVisibleLaterDialogButton()) {
+          if (await dismissBlockingLaterDialog()) {
+            dismissedLaterDialog = true;
+            dismissedAfterClick = true;
+          }
+        }
+        scanVisibleComments();
+        if (isCommentPanelOpen(button)) {
+          emitCommentPanelStatus({ status: 'success', requestId, alreadyOpen: false, button: lastButton, dismissedLaterDialog,
+            message: dismissedLaterDialog ? '「後で」の案内を閉じて、コメント欄を自動で開けました。' : 'コメント欄を自動で開けました。' });
+          return;
+        }
+      }
+      // Only retry a click if a dialog appeared after the first click and was closed.
+      if (dismissedAfterClick && !retryAfterDialog) {
+        retryAfterDialog = true;
+        continue;
+      }
+      break;
     }
-
-    emitCommentPanelStatus({
-      status: 'error',
-      requestId,
-      button: descriptor,
-      message: 'コメントボタンは押せましたが、コメント欄が開いたことを確認できませんでした。'
-    });
+    emitCommentPanelStatus({ status: 'error', requestId, button: lastButton, dismissedLaterDialog,
+      message: clicked ? 'コメント欄が開いたことを確認できませんでした。自動記録中は次の確認時に再試行します。' : '案内またはコメント欄を開くボタンを確認できませんでした。自動記録中は次の確認時に再試行します。' });
   }
 
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   async function loadHistory(requestId) {
+    if (!captureAllowed) {
+      emitProgress({ status: 'error', requestId, message: '記録を開始してから過去コメントを読み込んでください。' });
+      return;
+    }
     if (historyLoading) {
       emitProgress({ status: 'running', requestId, message: 'すでに過去コメントを読み込み中です' });
       return;
@@ -583,8 +560,25 @@
     }
   }
 
-  function start() {
-    if (observer || !document.documentElement) return;
+  function updateObservation() {
+    if (!started) return;
+    const needed = captureAllowed || mutedUsers.size > 0;
+    if (!needed) {
+      observer?.disconnect();
+      observer = null;
+      if (scanTimer !== null) clearTimeout(scanTimer);
+      scanTimer = null;
+      if (scanInterval !== null) clearInterval(scanInterval);
+      scanInterval = null;
+      // Clearing the mute list has already restored hidden comments.
+      elementUsers.clear();
+      return;
+    }
+    if (observer) {
+      // Newly enabled capture or a changed mute list should cover existing rows.
+      scheduleScan();
+      return;
+    }
     observer = new MutationObserver((records) => {
       let relevant = false;
       for (const record of records) {
@@ -601,10 +595,15 @@
       }
       if (relevant) scheduleScan();
     });
-
     observer.observe(document.documentElement, { childList: true, subtree: true });
-    setTimeout(scanVisibleComments, 1500);
-    setInterval(scanVisibleComments, 5000);
+    scanInterval = setInterval(scanVisibleComments, 5000);
+    scheduleScan();
+  }
+
+  function start() {
+    if (started || !document.documentElement) return;
+    started = true;
+    updateObservation();
     window.postMessage({ source: SOURCE, type: 'BRIDGE_READY' }, '*');
   }
 
@@ -612,13 +611,24 @@
     if (event.source !== window) return;
     const data = event.data;
     if (data?.source === SOURCE && data.type === 'NETWORK_COMMENT') {
-      if (data.payload?.captureRoute === location.pathname && isComment(data.payload)) emitComment(data.payload);
+      if (captureAllowed && data.payload?.captureRoute === location.pathname && isComment(data.payload)) emitComment(data.payload);
       return;
     }
     if (!data || data.source !== SOURCE || data.direction !== 'TO_PAGE') return;
-    if (data.type === 'SET_MUTED_USERS') {
+    if (data.type === 'SET_CAPTURE_ENABLED') {
+      const previous = captureAllowed;
+      captureAllowed = data.payload?.enabled === true;
+      if (previous && !captureAllowed) {
+        seen.clear();
+        oldestSeenAt = Infinity;
+        historyCancelled = true;
+      }
+      updateObservation();
+    } else if (data.type === 'SET_MUTED_USERS') {
       mutedUsers = new Set((data.payload || []).map(String));
       applyMute();
+      if (!mutedUsers.size) elementUsers.clear();
+      updateObservation();
     } else if (data.type === 'RESCAN') {
       scanVisibleComments();
     } else if (data.type === 'OPEN_COMMENT_PANEL') {

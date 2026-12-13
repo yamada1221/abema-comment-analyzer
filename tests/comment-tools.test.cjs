@@ -80,3 +80,16 @@ test('replay uses timestamps for speed, seeking, next, tied timestamps and end s
   rows.push({comment:c('new','new',20000),tags:[]});assert.equal(replay.rows.length,3);
   replay.reset([]);assert.equal(replay.visible().count,0);
 });
+
+test('coalesce runs once after changes stop, and at least every maxWait while they continue',()=>{
+  const {coalesce}=require('node:vm').runInNewContext(require('node:fs').readFileSync(require('node:path').join(__dirname,'../comment-tools.js'),'utf8')+';ABEMACommentTools',{setTimeout,clearTimeout});
+  let clock=0,runs=0;const timers=new Map();let seq=0;
+  const setTimer=(fn,ms)=>{const id=++seq;timers.set(id,{fn,at:clock+ms});return id;};
+  const clearTimer=id=>timers.delete(id);
+  const advance=ms=>{clock+=ms;for(const [id,t] of [...timers])if(t.at<=clock){timers.delete(id);t.fn();}};
+  const trigger=coalesce(()=>runs++,{delayMs:30,maxWaitMs:100,setTimer,clearTimer,now:()=>clock});
+  trigger();advance(20);trigger();advance(20);assert.equal(runs,0);advance(10);assert.equal(runs,1);
+  for(let i=0;i<12;i++){trigger();advance(10);}
+  assert.equal(runs,2,'maxWait forces a run during a continuous stream');
+  trigger();trigger.flush();assert.equal(runs,3);assert.equal(trigger.pending(),false);
+});

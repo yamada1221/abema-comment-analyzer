@@ -144,6 +144,24 @@
       return { count: lo, rows: this.rows.slice(Math.max(0,lo-limit),lo) };
     }
   }
+  // Run fn once after changes stop for delayMs, but at least every maxWaitMs while
+  // changes keep arriving. Used to keep full-history analysis off the hot save path (#27).
+  function coalesce(fn, { delayMs = 30000, maxWaitMs = 120000, setTimer = setTimeout, clearTimer = clearTimeout, now = Date.now } = {}) {
+    let timer = null, firstAt = 0;
+    function fire() {
+      timer = null; firstAt = 0;
+      try { const result = fn(); if (result && typeof result.catch === 'function') result.catch(() => {}); } catch (_) {}
+    }
+    function trigger() {
+      const t = now();
+      if (!firstAt) firstAt = t;
+      if (timer) clearTimer(timer);
+      timer = setTimer(fire, Math.max(0, Math.min(delayMs, firstAt + maxWaitMs - t)));
+    }
+    trigger.flush = () => { if (timer) { clearTimer(timer); fire(); } };
+    trigger.pending = () => Boolean(timer);
+    return trigger;
+  }
   root.ABEMACommentTools = { DEFAULT_TAG_SETTINGS, TAG_NAMES, normalize, time, key, reliable, isEmojiOnly,
-    normalizeTagSettings, migrateLabelSettings, parseRules, annotate, filterRows, emojiEvidence, Replay };
+    normalizeTagSettings, migrateLabelSettings, parseRules, annotate, filterRows, emojiEvidence, Replay, coalesce };
 })(globalThis);
