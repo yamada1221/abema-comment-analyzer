@@ -141,12 +141,10 @@ function clearLearningPreview() {
   learningLastRun = 0;
 }
 function renderLearningCandidates(settings, force = false, drawCached = true) {
-  const box = $('learningCandidates'), status = $('learningStatus');
   const cfg = {...DEFAULT_MODERATION, ...(settings || {})};
   if (!cfg.learningEnabled) {
     clearLearningPreview();
-    box.innerHTML = '';
-    status.textContent = '学習型ミュートは無効です。指定したコメントは保存されています。';
+    if (drawCached) paintLearningCandidates(cfg);
     return;
   }
   const key = JSON.stringify(cfg);
@@ -163,19 +161,28 @@ function renderLearningCandidates(settings, force = false, drawCached = true) {
       if (learningRequest !== request) return;
       learningRequest = null;
       learningResult = result?.ok ? result : {ready:false, reason:`学習型ミュートの分析に失敗しました: ${result?.error || '応答がありません'}`};
-      // Like the comment lists, wait while text is selected so a copy is not lost.
-      if (textSelectedInPage()) learningDrawHeld = cfg; else { learningDrawHeld = null; drawLearningCandidates(cfg); }
+      paintLearningCandidates(cfg);
     });
   }
   // Automatic refreshes after new comments only ask for a new answer when due; the
   // answer draws itself, so the cached one is not redrawn every time.
-  if (!drawCached) return;
-  if (!learningResult) {
+  if (drawCached) paintLearningCandidates(cfg);
+}
+// Every change to the candidate box goes through here. Like the comment lists, it is left
+// alone while text in the page is selected so a copy is not lost (#41 review); when the
+// selection ends it is drawn from the state at that moment, never from a held answer that
+// a later settings change has made stale.
+function paintLearningCandidates(cfg) {
+  if (textSelectedInPage()) { learningDrawHeld = true; return; }
+  learningDrawHeld = false;
+  const box = $('learningCandidates'), status = $('learningStatus');
+  if (!cfg.learningEnabled) {
+    box.innerHTML = '';
+    status.textContent = '学習型ミュートは無効です。指定したコメントは保存されています。';
+  } else if (!learningResult) {
     box.innerHTML = '';
     status.textContent = '学習型ミュートの候補を分析しています…';
-    return;
-  }
-  drawLearningCandidates(cfg);
+  } else drawLearningCandidates(cfg);
 }
 function drawLearningCandidates(cfg) {
   const box=$('learningCandidates'),status=$('learningStatus');
@@ -486,8 +493,8 @@ async function reloadCommentRange(){commentsResetVersion++;await refreshStoredCo
 // The window controls follow storage only when the saved value changes (here or in
 // another page), so a refresh never undoes what the user is typing.
 let lastStoredWindowMinutes=null;
-// Settings of the last full load, and a candidate answer waiting for a selection to end.
-let lastLearningSettings,learningDrawHeld=null;
+// Settings of the last full load, and whether the candidate box waits for a selection to end.
+let lastLearningSettings,learningDrawHeld=false;
 async function load(renderForms=true){const previewVersion=learningInputVersion;const d=await chrome.storage.local.get(['mutedUsers','learningAutoMutedUsers','analysisWindowMinutes','historyLoadProgress','commentPanelOpenStatus','moderationSettings','autoMuteLog','autoProgramSettings','autoProgramStatus','userTags','learningSelectedSamples','entitlement','autoTagSettings','backgroundCaptureStatus']);autoTagSettings=d.autoTagSettings;renderBackgroundCapture(d.backgroundCaptureStatus);entitlement=d.entitlement;learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(d.learningSelectedSamples);userTags=ABEMAUserTags.normalizeMap(d.userTags);mutedUsers=(d.mutedUsers||[]).map(String);learningAutoMutedUsers=(d.learningAutoMutedUsers||[]).map(String);const storedWindow=Math.min(MAX_WINDOW_MINUTES,Math.max(1,Number(d.analysisWindowMinutes)||60));if(storedWindow!==lastStoredWindowMinutes){lastStoredWindowMinutes=storedWindow;windowMinutes=storedWindow;syncControlsFromMinutes(windowMinutes);}await refreshStoredComments();renderHistoryStatus(d.historyLoadProgress);renderCommentPanelOpenStatus(d.commentPanelOpenStatus);if(renderForms){renderModerationSettings(d.moderationSettings);renderAutoProgramSettings(d.autoProgramSettings);}renderAutoProgramStatus(d.autoProgramStatus);renderAutoMuteLog(d.autoMuteLog);renderSelectedLearningSamples();lastLearningSettings=d.moderationSettings;if(previewVersion===learningInputVersion)renderLearningCandidates(d.moderationSettings);if(renderForms)applyFilter();else redrawUnlessSelecting();}
 function applyFilter(){const anchor=analysisAnchor(),span=windowMinutes*60000;comments=storedComments.filter(c=>{const t=commentTime(c);return t&&anchor-t>=0&&anchor-t<=span;});render();}
 function groups(){const m=new Map();for(const c of comments){const u=String(c.userId||'unknown');if(!m.has(u))m.set(u,[]);m.get(u).push(c);}return[...m].map(([userId,list])=>({userId,list,count:list.length})).sort((a,b)=>b.count-a.count);}
@@ -599,7 +606,7 @@ async function refreshCommentView(){await refreshStoredComments();redrawUnlessSe
 let redrawHeld=false;
 function textSelectedInPage(){const sel=document.getSelection();return !!(sel&&sel.rangeCount&&!sel.isCollapsed&&String(sel).trim()&&document.querySelector('main')?.contains(sel.anchorNode));}
 function redrawUnlessSelecting(){if(textSelectedInPage()){redrawHeld=true;return;}redrawHeld=false;applyFilter();}
-document.addEventListener('selectionchange',()=>{if(textSelectedInPage())return;if(redrawHeld)redrawUnlessSelecting();if(learningDrawHeld){const cfg=learningDrawHeld;learningDrawHeld=null;drawLearningCandidates(cfg);}});
+document.addEventListener('selectionchange',()=>{if(textSelectedInPage())return;if(redrawHeld)redrawUnlessSelecting();if(learningDrawHeld)paintLearningCandidates({...DEFAULT_MODERATION,...(lastLearningSettings||{})});});
 $('refresh').onclick=()=>load();$('userSearch').oninput=()=>{userLimit=200;renderUsers(groups());};$('exportJson').onclick=()=>download('abema-comments.json',jsonArrayParts(comments,c=>({...c,userTags:[...ABEMAUserTags.get(userTags,String(c.userId))]})),'application/json');$('exportCsv').onclick=()=>{
   const values=comments.map(c=>[
     new Date(commentTime(c)).toISOString(),c.userId,c.message,c.pageTitle,

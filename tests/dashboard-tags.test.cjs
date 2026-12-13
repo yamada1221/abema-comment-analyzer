@@ -1344,3 +1344,63 @@ test('a window applied in another dashboard updates this one, controls and chart
     assert.match(second.el('timelineTitle').textContent, /2時間/);
   } finally { first.close(); second.close(); }
 });
+
+function selectText(w, node) {
+  const range = w.document.createRange(); range.selectNodeContents(node);
+  w.document.getSelection().removeAllRanges(); w.document.getSelection().addRange(range);
+}
+function clearSelection(w) {
+  w.document.getSelection().removeAllRanges();
+  w.document.dispatchEvent(new w.Event('selectionchange'));
+}
+const evidenceAnswer = { ok: true, ready: true, mode: 'selected-comments', selectedSamples: 1, normalUsers: 5, candidateCount: 1,
+  candidates: [{ userId: 'cand', score: 0.7, commentCount: 2, patterns: [], matchedCommentCount: 1,
+    evidence: [{ message: 'コピーしたい本文', createdAtMs: Date.now(), sourceUserId: 'src', sourceMessage: '学習元', score: 0.7 }] }] };
+
+test('a tag update from another page keeps a selection in the learned-mute candidates', async () => {
+  const store = fixture(data => ({ ...data, moderationSettings: { learningEnabled: true } }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    w.chrome.runtime.sendMessage = async message => message.type === 'PREVIEW_LEARNING_CANDIDATES' ? evidenceAnswer : { ok: true };
+    await store.local.set({ learningSelectedSamples: { version: 1, samples: [] } }); await settle(); await settle();
+    const details = el('learningCandidates').querySelector('.learning-evidence');
+    details.open = true;
+    selectText(w, details.querySelector('.msg'));
+    await store.local.set({ userTags: { 'user-a': ['別画面'] } }); await settle(); await settle();
+    assert.equal(el('learningCandidates').querySelector('.learning-evidence'), details, 'the candidate box was redrawn');
+    assert.equal(details.open, true);
+    assert.equal(String(w.document.getSelection()), 'コピーしたい本文');
+    clearSelection(w); await settle();
+    assert.match(el('learningCandidates').textContent, /cand/);
+    assert.notEqual(el('learningCandidates').querySelector('.learning-evidence'), details, 'the held redraw ran');
+  } finally { page.close(); }
+});
+
+test('turning learning off while a candidate answer waits for a selection shows the current state', async () => {
+  const store = fixture(data => ({ ...data, moderationSettings: { learningEnabled: true } }));
+  const page = await dashboard(store);
+  const errors = [];
+  try {
+    const { w, el } = page;
+    w.addEventListener('error', event => errors.push(event.error || event.message));
+    let answer = { ...evidenceAnswer, candidateCount: 0, candidates: [] };
+    w.chrome.runtime.sendMessage = async message => message.type === 'PREVIEW_LEARNING_CANDIDATES' ? answer : { ok: true };
+    await store.local.set({ learningSelectedSamples: { version: 1, samples: [] } }); await settle(); await settle();
+    assert.match(el('learningStatus').textContent, /候補 0人/);
+    selectText(w, w.document.querySelector('main'));
+    answer = evidenceAnswer;
+    const realNow = Date.now, start = realNow();
+    w.Date.now = () => start + 11000;
+    try {
+      await w.ABEMACommentStore.append([{ id: 'n1', userId: 'cand', message: '新着', createdAtMs: realNow() }]);
+      await new Promise(resolve => setTimeout(resolve, 2500)); await settle(); await settle();
+    } finally { w.Date.now = realNow; }
+    assert.match(el('learningStatus').textContent, /候補 0人/, 'the new answer waits for the selection');
+    await store.local.set({ moderationSettings: { learningEnabled: false } }); await settle(); await settle();
+    clearSelection(w); await settle();
+    assert.deepEqual(errors, []);
+    assert.equal(el('learningCandidates').innerHTML, '');
+    assert.match(el('learningStatus').textContent, /学習型ミュートは無効です/);
+  } finally { page.close(); }
+});
