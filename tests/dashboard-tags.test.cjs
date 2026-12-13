@@ -1404,3 +1404,64 @@ test('turning learning off while a candidate answer waits for a selection shows 
     assert.match(el('learningStatus').textContent, /学習型ミュートは無効です/);
   } finally { page.close(); }
 });
+
+test('learning turned off in another page keeps a selection in the comment results here', async () => {
+  const store = fixture(data => ({ ...data, moderationSettings: { learningEnabled: true } }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    w.chrome.runtime.sendMessage = async message => message.type === 'PREVIEW_LEARNING_CANDIDATES' ? evidenceAnswer : { ok: true };
+    await store.local.set({ learningSelectedSamples: { version: 1, samples: [] } }); await settle(); await settle();
+    assert.match(el('learningStatus').textContent, /候補 1人/);
+    const message = w.document.querySelector('#commentResults article .msg');
+    assert.ok(message, 'a comment is listed');
+    const text = message.textContent;
+    selectText(w, message);
+    // Another analysis page saves the setting.
+    await store.local.set({ moderationSettings: { learningEnabled: false } }); await settle(); await settle();
+    assert.equal(w.document.querySelector('#commentResults article .msg'), message, 'the comment results were redrawn');
+    assert.equal(String(w.document.getSelection()), text);
+    clearSelection(w); await settle();
+    assert.equal(el('learningCandidates').innerHTML, '');
+    assert.match(el('learningStatus').textContent, /学習型ミュートは無効です/);
+    assert.notEqual(w.document.querySelector('#commentResults article .msg'), message, 'the held redraw ran');
+  } finally { page.close(); }
+});
+
+test('a held candidate answer is drawn when a redraw elsewhere drops the selection', async () => {
+  const store = fixture(data => ({ ...data, moderationSettings: { learningEnabled: true },
+    autoMuteLog: [{ userId: 'logged', reason: '選択する理由', at: Date.now() }] }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    let answer = { ...evidenceAnswer, candidateCount: 0, candidates: [] };
+    w.chrome.runtime.sendMessage = async message => message.type === 'PREVIEW_LEARNING_CANDIDATES' ? answer : { ok: true };
+    await store.local.set({ learningSelectedSamples: { version: 1, samples: [] } }); await settle(); await settle();
+    assert.match(el('learningStatus').textContent, /候補 0人/);
+    selectText(w, el('autoMuteLog').querySelector('.mute-log-item'));
+    answer = evidenceAnswer;
+    const realNow = Date.now, start = realNow();
+    w.Date.now = () => start + 11000;
+    try {
+      await w.ABEMACommentStore.append([{ id: 'n1', userId: 'cand', message: '新着', createdAtMs: realNow() }]);
+      await new Promise(resolve => setTimeout(resolve, 2500)); await settle(); await settle();
+    } finally { w.Date.now = realNow; }
+    assert.match(el('learningStatus').textContent, /候補 0人/, 'held while selecting');
+    // A tag change redraws the auto-mute log, which drops the selection; no selectionchange follows.
+    await store.local.set({ userTags: { 'user-a': ['別画面'] } }); await settle(); await settle();
+    assert.equal(String(w.document.getSelection()), '');
+    assert.match(el('learningStatus').textContent, /候補 1人/);
+    assert.match(el('commentResults').textContent, /新着/);
+  } finally { page.close(); }
+});
+
+test('the refresh button redraws at once even with text selected', async () => {
+  const store = fixture(), page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    const message = w.document.querySelector('#commentResults article .msg');
+    selectText(w, message);
+    el('refresh').click(); await settle(); await settle();
+    assert.notEqual(w.document.querySelector('#commentResults article .msg'), message);
+  } finally { page.close(); }
+});
