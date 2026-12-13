@@ -219,7 +219,9 @@ async function transferSettings() {
 // instead of writing a backup that would be refused on import.
 function transferMaxBytes(){return globalThis.ABEMA_TRANSFER_MAX_BYTES||256*1024*1024;}
 const utf8Encoder=new TextEncoder();
-async function transferCommentsJson(fixedBytes=0){const pieces=[],sizes=[];let total=fixedBytes;await ABEMACommentStore.forEachPage(page=>{for(const c of page){const json=JSON.stringify(c);const size=utf8Encoder.encode(json).length;pieces.push(pieces.length?','+json:json);sizes.push(size+1);total+=size+1;}});
+// Each comment is counted with a comma, but N comments need only N-1, so start one byte
+// below the fixed part; with no comments the total is then still within the limit.
+async function transferCommentsJson(fixedBytes=0){const pieces=[],sizes=[];let total=fixedBytes-1;await ABEMACommentStore.forEachPage(page=>{for(const c of page){const json=JSON.stringify(c);const size=utf8Encoder.encode(json).length;pieces.push(pieces.length?','+json:json);sizes.push(size+1);total+=size+1;}});
   // Pages come oldest first: drop from the front until the newest ones fit.
   let start=0;while(start<pieces.length&&total>transferMaxBytes())total-=sizes[start++];
   if(start&&start<pieces.length)pieces[start]=pieces[start].slice(1);

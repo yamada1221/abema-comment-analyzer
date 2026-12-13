@@ -1548,3 +1548,44 @@ test('a transfer file keeps the newest comments that fit the import limit and sa
     assert.match(el('transferStatus').textContent, /MBを超える引継ぎファイルは読み込めません/);
   } finally { page.close(); }
 });
+
+test('a transfer file that fits the limit to the byte leaves no comment out', async () => {
+  // N comments are joined by N-1 commas, so a file exactly at the limit must keep them all,
+  // and one byte over must drop exactly the oldest one (#47 review).
+  const now = Date.now();
+  const many = Array.from({ length: 12 }, (_, i) => ({ id: `c${i}`, userId: `u${i % 3}`, message: `日本語のコメント${i}`, createdAtMs: now - (12 - i) * 1000 }));
+  const page = await dashboard(fixture(data => ({ ...data, comments: many })));
+  try {
+    const { w, el } = page;
+    let parts;
+    w.download = (_name, content) => { parts = [].concat(content); };
+    const exportAt = async limit => {
+      w.ABEMA_TRANSFER_MAX_BYTES = limit;
+      await w.exportTransfer();
+      const text = parts.join('');
+      assert.ok(Buffer.byteLength(text) <= limit, `${Buffer.byteLength(text)} > ${limit}`);
+      const ids = JSON.parse(text).data.comments.map(c => c.id);
+      assert.deepEqual(ids, many.slice(12 - ids.length).map(c => c.id), 'the newest are kept');
+      return { omitted: 12 - ids.length, bytes: Buffer.byteLength(text), status: el('transferStatus').textContent };
+    };
+    w.ABEMA_TRANSFER_MAX_BYTES = 256 * 1024 * 1024;
+    await w.exportTransfer();
+    const full = parts.join('');
+    const fullBytes = Buffer.byteLength(full);
+    const stored = JSON.parse(full).data.comments;
+    assert.equal(stored.length, 12);
+    // Size of the file that keeps all but the oldest `k`: each dropped comment takes its comma with it.
+    const sizeWithout = k => fullBytes - stored.slice(0, k).reduce((n, c) => n + Buffer.byteLength(JSON.stringify(c)) + 1, 0);
+    for (const k of [0, 3]) {
+      const fit = sizeWithout(k);
+      const over = await exportAt(fit - 1); // the file is one byte over the limit
+      const exact = await exportAt(fit);
+      const under = await exportAt(fit + 1); // the file is one byte under the limit
+      assert.deepEqual([under.omitted, exact.omitted, over.omitted], [k, k, k + 1], `dropping ${k}`);
+      assert.equal(exact.bytes, fit);
+      if (k === 0) assert.doesNotMatch(exact.status, /含めていません/);
+      else assert.match(exact.status, new RegExp(`古いコメント ${k}件は含めていません`));
+      assert.match(over.status, new RegExp(`古いコメント ${k + 1}件は含めていません`));
+    }
+  } finally { page.close(); }
+});
