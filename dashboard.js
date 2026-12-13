@@ -214,11 +214,22 @@ async function transferSettings() {
 }
 // The history is never pruned, so the export reads it page by page and joins JSON
 // text, instead of holding every comment object plus a pretty-printed copy (#34).
-async function transferCommentsJson(){const pieces=[];await ABEMACommentStore.forEachPage(page=>{for(const c of page)pieces.push(pieces.length?','+JSON.stringify(c):JSON.stringify(c));});return {count:pieces.length,parts:pieces};}
+// A transfer file larger than this cannot be read back (importTransferFile). Comments are
+// no longer pruned, so export keeps the newest comments that fit and reports the rest,
+// instead of writing a backup that would be refused on import.
+function transferMaxBytes(){return globalThis.ABEMA_TRANSFER_MAX_BYTES||256*1024*1024;}
+const utf8Encoder=new TextEncoder();
+// Each comment is counted with a comma, but N comments need only N-1, so start one byte
+// below the fixed part; with no comments the total is then still within the limit.
+async function transferCommentsJson(fixedBytes=0){const pieces=[],sizes=[];let total=fixedBytes-1;await ABEMACommentStore.forEachPage(page=>{for(const c of page){const json=JSON.stringify(c);const size=utf8Encoder.encode(json).length;pieces.push(pieces.length?','+json:json);sizes.push(size+1);total+=size+1;}});
+  // Pages come oldest first: drop from the front until the newest ones fit.
+  let start=0;while(start<pieces.length&&total>transferMaxBytes())total-=sizes[start++];
+  if(start&&start<pieces.length)pieces[start]=pieces[start].slice(1);
+  return {count:pieces.length-start,omitted:start,parts:start?pieces.slice(start):pieces};}
 // One JSON object per line, as parts for download().
 function jsonArrayParts(list,map=x=>x){const out=['['];list.forEach((x,i)=>out.push((i?',\n':'\n')+JSON.stringify(map(x))));out.push(list.length?'\n]':']');return out;}
 function transferJson(payload,commentParts){const {data,...head}=payload;const rest=JSON.stringify(data);const body=rest.length>2?rest.slice(0,-1)+',':'{';return [JSON.stringify(head).slice(0,-1)+',"data":'+body+'"comments":[',...commentParts,']}}'];}
-async function exportTransfer(){try{const data=await transferSettings();data.userTags=ABEMAUserTags.normalizeMap(data.userTags);data.autoTagExclusions=ABEMAAutoUserTags.normalizeExclusions(data.autoTagExclusions);data.learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(data.learningSelectedSamples);const manifest=chrome.runtime.getManifest();const payload={format:TRANSFER_FORMAT,schemaVersion:TRANSFER_SCHEMA_VERSION,extensionVersion:manifest.version,exportedAt:new Date().toISOString(),data};const commentJson=await transferCommentsJson();const stamp=new Date().toISOString().replace(/[-:]/g,'').replace(/T/,'-').replace(/\..+$/,'');download(`abema-comment-analyzer-transfer-v${manifest.version}-${stamp}.json`,transferJson(payload,commentJson.parts),'application/json');setTransferStatus(`引継ぎファイルを書き出しました。コメント ${commentJson.count}件、ミュート ${(data.mutedUsers||[]).length}件、タグ付きユーザー ${Object.keys(data.userTags).length}件を含みます。`);}catch(e){setTransferStatus(`書き出しに失敗しました: ${e.message||e}`,true);}}
+async function exportTransfer(){try{const data=await transferSettings();data.userTags=ABEMAUserTags.normalizeMap(data.userTags);data.autoTagExclusions=ABEMAAutoUserTags.normalizeExclusions(data.autoTagExclusions);data.learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(data.learningSelectedSamples);const manifest=chrome.runtime.getManifest();const payload={format:TRANSFER_FORMAT,schemaVersion:TRANSFER_SCHEMA_VERSION,extensionVersion:manifest.version,exportedAt:new Date().toISOString(),data};const fixedBytes=utf8Encoder.encode(transferJson(payload,[]).join('')).length;if(fixedBytes>transferMaxBytes())throw new Error('設定・学習データだけで引継ぎファイルの上限を超えています');const commentJson=await transferCommentsJson(fixedBytes);const stamp=new Date().toISOString().replace(/[-:]/g,'').replace(/T/,'-').replace(/\..+$/,'');download(`abema-comment-analyzer-transfer-v${manifest.version}-${stamp}.json`,transferJson(payload,commentJson.parts),'application/json');setTransferStatus(`引継ぎファイルを書き出しました。コメント ${commentJson.count}件、ミュート ${(data.mutedUsers||[]).length}件、タグ付きユーザー ${Object.keys(data.userTags).length}件を含みます。`+(commentJson.omitted?`読み込める大きさ（${Math.round(transferMaxBytes()/1048576)}MB）に収めるため、古いコメント ${commentJson.omitted}件は含めていません（端末に保存したコメントは消していません）。`:''));}catch(e){setTransferStatus(`書き出しに失敗しました: ${e.message||e}`,true);}}
 function validateTransferData(data) {
   const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
   const id = value => (typeof value === 'string' && !!value.trim()) ||
@@ -316,9 +327,9 @@ async function importTransferFile(file) {
   try {
     if (!file) return;
     // A malformed or gigantic backup must not exhaust Chrome memory by default.
-    const maxBytes = 256 * 1024 * 1024;
+    const maxBytes = transferMaxBytes();
     if (Number.isFinite(file.size) && file.size > maxBytes) {
-      throw new Error('256MBを超える引継ぎファイルは読み込めません');
+      throw new Error(`${Math.round(maxBytes / 1048576)}MBを超える引継ぎファイルは読み込めません`);
     }
     const jsonText = await file.text();
     if (typeof jsonText !== 'string' || jsonText.length > maxBytes) {
