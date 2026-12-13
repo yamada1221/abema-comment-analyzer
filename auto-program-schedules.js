@@ -6,7 +6,9 @@
   const HOSUTE_DAYS = [2, 3, 4, 5, 6];
   const DEFAULTS = {
     enabled: false, primaryEnabled: true,
-    keyword: '報道ステーション', url: NEWS_URL, days: [2, 3, 4, 5, 6],
+    // The program-name slot starts empty: 報道ステーション has its own timed slot below, and an
+    // empty name means this slot is not monitored (Yaoroz, 2026-12-13).
+    keyword: '', url: NEWS_URL, days: [2, 3, 4, 5, 6],
     startTime: '00:00', endTime: '02:00', closeOwnedTab: true, openActive: false,
     missingPollsToStop: 2,
     newsEnabled: true, newsStartTime: '00:01', newsEndTime: '01:20',
@@ -39,7 +41,8 @@
     const s = { ...DEFAULTS, ...settings };
     const daily = [0, 1, 2, 3, 4, 5, 6];
     return [
-      { ...s, id: 'primary', label: s.keyword, enabled: s.primaryEnabled, timed: false },
+      { ...s, id: 'primary', label: s.keyword,
+        enabled: s.primaryEnabled && String(s.keyword || '').trim() !== '', timed: false },
       { ...s, id: 'news', label: '報道ステーション', keyword: '', url: NEWS_URL,
         enabled: s.newsEnabled, days: HOSUTE_DAYS, startTime: s.newsStartTime, endTime: s.newsEndTime, timed: true },
       { ...s, id: 'cnn', label: 'CNNj', keyword: '', url: NEWS_URL,
@@ -49,6 +52,8 @@
 
   function windows(now, settings, force = false) {
     return programs(settings).flatMap(program => {
+      // A program-name slot without a name has nothing to look for, even when forced.
+      if (!program.timed && !String(program.keyword || '').trim()) return [];
       const schedule = scheduleState(now, program);
       if (!force && (!settings.enabled || !program.enabled || !schedule.inWindow)) return [];
       // Keep the original primary key for sessions made by previous versions.

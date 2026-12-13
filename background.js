@@ -545,7 +545,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
 
   if (message.type === 'AUTO_PROGRAM_CHECK_NOW') {
-    inspectExistingAbema(String(message.keyword || DEFAULT_AUTO_PROGRAM.keyword))
+    const keyword = String(message.keyword || '').trim();
+    if (!keyword) {
+      sendResponse({ ok: false, error: '番組名が空欄です。' });
+      return false;
+    }
+    inspectExistingAbema(keyword)
       .then((state) => sendResponse({ ok: true, state }))
       .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;

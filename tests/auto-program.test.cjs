@@ -94,6 +94,8 @@ function harness({ capture = true, initialTabs = [], settings = {}, readState, l
   });
   return {
     data, tabs, created, removed, updated, panelRequests, local,
+    // Swap the schedule rules in place, as an extension update does.
+    loadSchedules: text => vm.runInContext(text, context),
     storeReady: () => context.ABEMACommentStore.ready(),
     storedComments: () => env.comments(),
     install: details => installed.forEach(callback => callback(details)),
@@ -608,4 +610,63 @@ test('manual start takes over a waiting automatic session without closing its pa
   assert.equal(h.data.autoProgramSession, null);
   assert.equal(h.tabs.size, 1);
   assert.equal(h.created.length, 1);
+});
+
+const schedulesSource = fs.readFileSync(path.join(__dirname, '../auto-program-schedules.js'), 'utf8');
+
+test('the initial settings watch only the timed 報道ステーション slot and stop it at 01:20', async () => {
+  const h = harness({ capture: false });
+  h.data.autoProgramSettings = { enabled: true, cnnEnabled: false }; // a new install that only turned automation on
+  h.setTime(new Date(2026, 9, 13, 0, 0)); // Tuesday 00:00 JST
+  await h.tick();
+  assert.equal(h.created.length, 0, 'the empty program-name slot is not monitored');
+  h.setTime(new Date(2026, 9, 13, 0, 1));
+  await h.tick();
+  assert.equal(h.data.autoProgramSession.windowKey, 'news:2026-10-13');
+  assert.equal(h.data.autoProgramStatus.message.match(/報道ステーション/g).length, 1);
+  h.setTime(new Date(2026, 9, 13, 1, 19));
+  await h.tick(); assert.equal(h.data.captureEnabled, true);
+  h.setTime(new Date(2026, 9, 13, 1, 20));
+  await h.tick();
+  assert.equal(h.data.captureEnabled, false);
+  assert.equal(h.tabs.size, 0);
+  h.setTime(new Date(2026, 9, 13, 1, 59));
+  await h.tick();
+  assert.equal(h.created.length, 1, 'nothing reopens before 02:00');
+});
+
+test('an empty program name is skipped even by a forced check', async () => {
+  const h = harness({ capture: false, settings: { keyword: '   ', primaryEnabled: true } });
+  h.setTime(new Date(2026, 9, 11, 12, 0)); // Sunday noon, outside every slot
+  await h.tick({ force: true });
+  // A forced check still opens the timed slots, but never the unnamed program slot.
+  const keys = h.data.autoProgramSession?.windowKeys || [];
+  assert.ok(keys.length > 0);
+  assert.ok(keys.every(key => /^(news|cnn):/.test(key)), keys.join(', '));
+  assert.notEqual(h.data.autoProgramSession.keyword.trim(), '');
+});
+
+test('a recording started by the old daily NEWS slot ends on Sunday and Monday after the update, but continues Tuesday to Saturday', async () => {
+  const oldDaily = schedulesSource.replace('days: HOSUTE_DAYS', 'days: daily');
+  assert.notEqual(oldDaily, schedulesSource);
+  for (const [date, continues] of [[new Date(2026, 9, 12, 0, 25), false], [new Date(2026, 9, 13, 0, 25), true]]) {
+    const h = harness({ capture: false, settings: { primaryEnabled: false, newsEnabled: true } });
+    h.loadSchedules(oldDaily);
+    h.setTime(date);
+    await h.tick();
+    assert.equal(h.data.captureEnabled, true, 'the old version is recording');
+    const tabId = h.data.autoProgramSession.tabId;
+    h.loadSchedules(schedulesSource); // the extension is updated
+    h.setTime(new Date(date.getTime() + 60000));
+    await h.tick();
+    if (continues) {
+      assert.equal(h.data.autoProgramSession.tabId, tabId);
+      assert.equal(h.data.captureEnabled, true);
+    } else {
+      // Sunday and Monday are no longer slot days, so the recording ends at the next check.
+      assert.equal(h.data.autoProgramSession, null);
+      assert.equal(h.data.captureEnabled, false);
+      assert.equal(h.tabs.size, 0);
+    }
+  }
 });
