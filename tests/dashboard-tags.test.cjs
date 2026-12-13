@@ -1509,3 +1509,42 @@ test('the program-name slot needs a day only when it has a name', async () => {
     assert.equal(store.state.autoProgramSettings.keyword, '');
   } finally { page.close(); }
 });
+
+test('a transfer file keeps the newest comments that fit the import limit and says how many were left out', async () => {
+  const now = Date.now();
+  const many = Array.from({ length: 40 }, (_, i) => ({ id: `c${i}`, userId: `u${i % 5}`, message: `コメント${i}`.padEnd(30, 'あ'), createdAtMs: now - (40 - i) * 1000 }));
+  const store = fixture(data => ({ ...data, comments: many }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    let parts;
+    w.download = (_name, content) => { parts = [].concat(content); };
+    await w.exportTransfer();
+    const full = Buffer.byteLength(parts.join(''));
+    const limit = full - 1000; // about ten comments too many
+    w.ABEMA_TRANSFER_MAX_BYTES = limit;
+    await w.exportTransfer();
+    const text = parts.join('');
+    assert.ok(Buffer.byteLength(text) <= limit, `${Buffer.byteLength(text)} > ${limit}`);
+    const exported = JSON.parse(text);
+    const ids = exported.data.comments.map(c => c.id);
+    assert.ok(ids.length > 0 && ids.length < 40, String(ids.length));
+    assert.equal(ids.at(-1), 'c39', 'the newest comment is kept');
+    assert.ok(!ids.includes('c0'), 'the oldest are left out');
+    assert.deepEqual(ids, many.slice(40 - ids.length).map(c => c.id));
+    const omitted = 40 - ids.length;
+    assert.match(el('transferStatus').textContent, new RegExp(`古いコメント ${omitted}件は含めていません`));
+    assert.equal((await w.ABEMACommentStore.getAll()).length, 40, 'nothing is deleted');
+    // The smaller file reads back in another installation with the same limit.
+    const other = await dashboard(fixture(data => ({ ...data, comments: [] })));
+    try {
+      other.w.ABEMA_TRANSFER_MAX_BYTES = limit;
+      await other.w.importTransferFile({ size: Buffer.byteLength(text), text: async () => text });
+      assert.doesNotMatch(other.el('transferStatus').textContent, /失敗|読み込めません/);
+      assert.equal(other.w.ABEMACommentStore && (await other.w.ABEMACommentStore.getAll()).length, ids.length);
+    } finally { other.close(); }
+    // A file over the limit is refused before reading.
+    await w.importTransferFile({ size: limit + 1, text: async () => text });
+    assert.match(el('transferStatus').textContent, /MBを超える引継ぎファイルは読み込めません/);
+  } finally { page.close(); }
+});
