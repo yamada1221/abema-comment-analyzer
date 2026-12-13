@@ -173,6 +173,19 @@ async function waitForContent(tabId, keyword, maxAttempts = 12, isCurrent = () =
   throw lastError || new Error('ABEMAタブへ接続できませんでした');
 }
 
+// A session remembers the settings it started with. A changed built-in default is not a
+// change by the user: v0.13.4 emptied the program name that settings saved without one
+// used to get, so a recording started by the previous version keeps its tab and start time.
+const LEGACY_DEFAULTS = [{ keyword: '報道ステーション' }];
+function sameSettings(sessionKey, config) {
+  if (sessionKey === JSON.stringify(config)) return true;
+  return LEGACY_DEFAULTS.some(defaults => {
+    const keys = Object.keys(defaults);
+    if (keys.some(key => config[key] !== DEFAULT_AUTO_PROGRAM[key])) return false;
+    return sessionKey === JSON.stringify({ ...config, ...defaults });
+  });
+}
+
 async function ensureSession(settings, windowKey) {
   const data = await chrome.storage.local.get(['autoProgramSession', 'captureEnabled']);
   let session = data.autoProgramSession || null;
@@ -333,7 +346,7 @@ async function runAutoProgramTick({ force = false } = {}, revision) {
   const settingsKey = JSON.stringify(config);
   const sessionUrl = session?.targetUrl || session?.lastDetection?.url;
   const sessionKeyword = session?.keyword || session?.lastDetection?.keyword;
-  const changed = session?.settingsKey ? session.settingsKey !== settingsKey :
+  const changed = session?.settingsKey ? !sameSettings(session.settingsKey, config) :
     sessionKeyword && sessionKeyword !== settings.keyword;
   if (session && (!sessionWindowKeys(session).some(key => keys.includes(key))
       || (sessionUrl && !urlMatchesTarget(sessionUrl, settings.url)) || changed)) {
@@ -545,7 +558,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
 
   if (message.type === 'AUTO_PROGRAM_CHECK_NOW') {
-    inspectExistingAbema(String(message.keyword || DEFAULT_AUTO_PROGRAM.keyword))
+    const keyword = String(message.keyword || '').trim();
+    if (!keyword) {
+      sendResponse({ ok: false, error: '番組名が空欄です。' });
+      return false;
+    }
+    inspectExistingAbema(keyword)
       .then((state) => sendResponse({ ok: true, state }))
       .catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
     return true;

@@ -1465,3 +1465,47 @@ test('the refresh button redraws at once even with text selected', async () => {
     assert.notEqual(w.document.querySelector('#commentResults article .msg'), message);
   } finally { page.close(); }
 });
+
+test('an empty program name is shown, saved, transferred and checked as empty', async () => {
+  const store = storage({ autoProgramSettings: { enabled: true } });
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    assert.equal(el('autoProgramKeyword').value, '');
+    const sent = [];
+    w.chrome.runtime.sendMessage = async message => { sent.push(message.type); return { ok: true }; };
+    await el('saveAutoProgram').onclick(); await settle();
+    assert.equal(store.state.autoProgramSettings.keyword, '');
+    await page.w.load(); await settle();
+    assert.equal(el('autoProgramKeyword').value, '');
+    let exported;
+    w.download = (_name, text) => { exported = JSON.parse([].concat(text).join('')); };
+    await w.exportTransfer();
+    assert.equal(exported.data.autoProgramSettings.keyword, '');
+    await store.local.set({ autoProgramSettings: { ...store.state.autoProgramSettings, keyword: '別の番組' } });
+    await w.importTransferFile({ text: async () => JSON.stringify(exported) });
+    assert.equal(store.state.autoProgramSettings.keyword, '');
+    sent.length = 0;
+    await el('inspectAutoProgram').onclick();
+    assert.deepEqual(sent, []);
+    assert.match(el('autoProgramStatus').textContent, /番組名を入力/);
+  } finally { page.close(); }
+});
+
+test('the program-name slot needs a day only when it has a name', async () => {
+  const store = storage({ autoProgramSettings: { enabled: true, primaryEnabled: true, keyword: '' } });
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    w.chrome.runtime.sendMessage = async () => ({ ok: true });
+    w.document.querySelectorAll('.autoProgramDay').forEach(cb => { cb.checked = false; });
+    await el('saveAutoProgram').onclick(); await settle();
+    assert.equal(el('autoProgramSaved').textContent.includes('監視曜日'), false);
+    assert.deepEqual(store.state.autoProgramSettings.days, []);
+    assert.equal(store.state.autoProgramSettings.primaryEnabled, true);
+    el('autoProgramKeyword').value = '別の番組';
+    await el('saveAutoProgram').onclick(); await settle();
+    assert.match(el('autoProgramSaved').textContent, /監視曜日を1つ以上/);
+    assert.equal(store.state.autoProgramSettings.keyword, '');
+  } finally { page.close(); }
+});

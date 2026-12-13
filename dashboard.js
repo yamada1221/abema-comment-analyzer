@@ -25,7 +25,7 @@ function renderAutoProgramSettings(settings) {
   const s={...DEFAULT_AUTO_PROGRAM,...(settings||{})};
   $('autoProgramEnabled').checked=!!s.enabled;
   $('autoProgramPrimaryEnabled').checked=!!s.primaryEnabled;
-  $('autoProgramKeyword').value=s.keyword||'報道ステーション';
+  $('autoProgramKeyword').value=s.keyword||'';
   $('autoProgramUrl').value=s.url||DEFAULT_AUTO_PROGRAM.url;
   $('autoProgramStart').value=s.startTime||'00:00';
   $('autoProgramEnd').value=s.endTime||'02:00';
@@ -553,9 +553,9 @@ $('saveAutoProgram').onclick=async()=>{
   let url=$('autoProgramUrl').value.trim();
   try{const u=new URL(url);if(u.protocol!=='https:'||u.hostname!=='abema.tv')throw new Error();url=u.href;}
   catch(_){$('autoProgramSaved').textContent='ABEMAのURLを指定してください';return;}
-  if($('autoProgramPrimaryEnabled').checked&&!days.length){$('autoProgramSaved').textContent='監視曜日を1つ以上選んでください';return;}
+  if($('autoProgramPrimaryEnabled').checked&&$('autoProgramKeyword').value.trim()&&!days.length){$('autoProgramSaved').textContent='監視曜日を1つ以上選んでください';return;}
   const settings={enabled:$('autoProgramEnabled').checked,primaryEnabled:$('autoProgramPrimaryEnabled').checked,
-    keyword:$('autoProgramKeyword').value.trim()||'報道ステーション',url,days,
+    keyword:$('autoProgramKeyword').value.trim(),url,days,
     startTime:$('autoProgramStart').value||'00:00',endTime:$('autoProgramEnd').value||'02:00',
     closeOwnedTab:$('autoProgramCloseTab').checked,openActive:$('autoProgramOpenActive').checked,missingPollsToStop:2};
   for(const [prefix,key] of [['News','news'],['Cnn','cnn']]){
@@ -573,7 +573,7 @@ $('saveAutoProgram').onclick=async()=>{
     $('autoProgramSaved').textContent='保存しました';setTimeout(()=>$('autoProgramSaved').textContent='',1800);
   }catch(error){$('autoProgramSaved').textContent='監視の再設定に失敗しました。拡張機能を再読み込みしてください。';}
 };
-$('inspectAutoProgram').onclick=async()=>{const keyword=$('autoProgramKeyword').value.trim()||'報道ステーション';$('autoProgramStatus').textContent='現在のABEMA画面を確認しています…';try{const r=await chrome.runtime.sendMessage({source:'abema-comment-analyzer',type:'AUTO_PROGRAM_CHECK_NOW',keyword});if(!r?.ok)$('autoProgramStatus').textContent='番組名確認に失敗しました。';}catch(e){$('autoProgramStatus').textContent='バックグラウンド処理へ接続できません。拡張機能を再読み込みしてください。';}};
+$('inspectAutoProgram').onclick=async()=>{const keyword=$('autoProgramKeyword').value.trim();if(!keyword){$('autoProgramStatus').textContent='番組名を入力してから確認してください。';return;}$('autoProgramStatus').textContent='現在のABEMA画面を確認しています…';try{const r=await chrome.runtime.sendMessage({source:'abema-comment-analyzer',type:'AUTO_PROGRAM_CHECK_NOW',keyword});if(!r?.ok)$('autoProgramStatus').textContent='番組名確認に失敗しました。';}catch(e){$('autoProgramStatus').textContent='バックグラウンド処理へ接続できません。拡張機能を再読み込みしてください。';}};
 $('stopAutoProgram').onclick=async()=>{try{await chrome.runtime.sendMessage({source:'abema-comment-analyzer',type:'AUTO_PROGRAM_STOP_NOW'});}catch(e){$('autoProgramStatus').textContent='停止処理に失敗しました。';}};
 
 $('openCommentPanelTest').onclick=async()=>{const id=Date.now();const tab=await findAbemaTab();if(!tab?.id){const p={status:'error',requestId:id,message:'ABEMAタブが見つかりません。ABEMAの視聴画面を開いてください。',updatedAt:id};await chrome.storage.local.set({commentPanelOpenStatus:p});renderCommentPanelOpenStatus(p);return;}const p={status:'starting',requestId:id,message:`ABEMAタブを検出しました: ${tab.title||'ABEMA'}`,updatedAt:id};await chrome.storage.local.set({commentPanelOpenStatus:p});renderCommentPanelOpenStatus(p);try{await chrome.tabs.sendMessage(tab.id,{source:'abema-comment-analyzer',type:'OPEN_COMMENT_PANEL_REQUEST',requestId:id});}catch(e){const err={status:'error',requestId:id,message:'ABEMAタブへ接続できません。拡張機能を更新後、ABEMAタブを再読み込みしてから再試行してください。',updatedAt:Date.now()};await chrome.storage.local.set({commentPanelOpenStatus:err});renderCommentPanelOpenStatus(err);}};

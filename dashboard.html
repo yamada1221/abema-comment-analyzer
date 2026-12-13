@@ -62,13 +62,13 @@
 </div><p class="muted-text">問題になった文章だけを「このコメントを学習」で指定できます。</p><p id="learningSampleStatus" role="status" aria-live="polite"></p><div id="detailComments" class="comments"></div><button id="moreDetailComments" type="button" hidden>さらに500件表示</button></aside></section><section id="captureSettings" class="chartbox" style="margin-bottom:16px"><div class="titleRow"><h2>指定番組の自動起動</h2><label><input id="autoProgramEnabled" type="checkbox"> 有効</label></div>
 <p style="color:#aaa">時刻はすべて日本時間です。約1分ごとに確認し、ABEMAを開いてコメント欄を表示します。同じチャンネルの時間帯が重なる場合はタブを共有し、最後の枠の終了時刻まで記録します。</p>
 <div class="auto-program-presets">
-<fieldset><legend><label><input id="autoProgramNewsEnabled" type="checkbox" checked> ABEMA NEWSチャンネル</label></legend><p>毎日・時刻指定で記録</p><label>開始 <input id="autoProgramNewsStart" type="time" value="00:01"></label> <label>終了 <input id="autoProgramNewsEnd" type="time" value="01:20"></label></fieldset>
+<fieldset><legend><label><input id="autoProgramNewsEnabled" type="checkbox" checked> 報道ステーション</label></legend><p>火〜土・ABEMA NEWSで時刻指定で記録</p><label>開始 <input id="autoProgramNewsStart" type="time" value="00:01"></label> <label>終了 <input id="autoProgramNewsEnd" type="time" value="01:20"></label></fieldset>
 <fieldset><legend><label><input id="autoProgramCnnEnabled" type="checkbox" checked> CNNj</label></legend><p>毎日・ABEMA NEWS内の枠を時刻指定で記録</p><label>開始 <input id="autoProgramCnnStart" type="time" value="16:00"></label> <label>終了 <input id="autoProgramCnnEnd" type="time" value="16:20"></label></fieldset>
 </div>
 <h3><label><input id="autoProgramPrimaryEnabled" type="checkbox" checked> 番組名を指定する枠</label></h3>
-<p style="color:#aaa">この枠は番組名を検出して記録を開始します。開始後は番組名表示が消えても終了時刻まで継続します。別チャンネルと重なる場合は、上の時刻指定枠を優先します。</p>
+<p style="color:#aaa">この枠は番組名を検出して記録を開始します。番組名が空欄のときは監視しません。開始後は番組名表示が消えても終了時刻まで継続します。別チャンネルと重なる場合は、上の時刻指定枠を優先します。</p>
 <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:12px">
-<div><label>番組名<br><input id="autoProgramKeyword" type="text" value="報道ステーション" style="width:100%"></label></div>
+<div><label>番組名<br><input id="autoProgramKeyword" type="text" value="" placeholder="空欄なら監視しません" style="width:100%"></label></div>
 <div><label>ABEMA URL<br><input id="autoProgramUrl" type="url" value="https://abema.tv/now-on-air/abema-news" style="width:100%"></label></div>
 <div><label>監視開始 <input id="autoProgramStart" type="time" value="00:00"></label> <label>終了 <input id="autoProgramEnd" type="time" value="02:00"></label></div>
 <div><div>監視曜日</div><label><input class="autoProgramDay" type="checkbox" value="0">日</label> <label><input class="autoProgramDay" type="checkbox" value="1">月</label> <label><input class="autoProgramDay" type="checkbox" value="2" checked>火</label> <label><input class="autoProgramDay" type="checkbox" value="3" checked>水</label> <label><input class="autoProgramDay" type="checkbox" value="4" checked>木</label> <label><input class="autoProgramDay" type="checkbox" value="5" checked>金</label> <label><input class="autoProgramDay" type="checkbox" value="6" checked>土</label></div>

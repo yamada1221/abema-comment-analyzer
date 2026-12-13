@@ -16,7 +16,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-function harness({ capture = true, initialTabs = [], settings = {}, readState, legacyComments } = {}) {
+function harness({ capture = true, initialTabs = [], settings = {}, readState, legacyComments, schedules } = {}) {
   const data = {
     autoProgramSettings: {
       enabled: true, keyword: '報道ステーション', url: TARGET,
@@ -56,6 +56,9 @@ function harness({ capture = true, initialTabs = [], settings = {}, readState, l
     constructor(...args) { super(...(args.length ? args : [now])); }
     static now() { return now; }
   }
+  // Each boot is a fresh service worker over the same storage and tabs, as after an update.
+  const boot = schedulesText => {
+  changed.length = 0; messages.length = 0; alarms.length = 0; installed.length = 0;
   const context = vm.createContext({
     console, URL, Date: Clock, setTimeout, clearTimeout,
     importScripts() {},
@@ -83,9 +86,12 @@ function harness({ capture = true, initialTabs = [], settings = {}, readState, l
     }
   });
   env.install(context);
-  vm.runInContext(fs.readFileSync(path.join(__dirname, '../auto-program-schedules.js'), 'utf8'), context);
+  vm.runInContext(schedulesText || fs.readFileSync(path.join(__dirname, '../auto-program-schedules.js'), 'utf8'), context);
   for (const file of ['user-tags.js', 'comment-tools.js', 'auto-user-tags.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), context);
   vm.runInContext(source, context, { filename: 'background.js' });
+  return context;
+  };
+  let context = boot(schedules);
   const send = message => new Promise((resolve, reject) => {
     const listener = messages[0];
     try {
@@ -94,6 +100,8 @@ function harness({ capture = true, initialTabs = [], settings = {}, readState, l
   });
   return {
     data, tabs, created, removed, updated, panelRequests, local,
+    // Restart the service worker with another version of the schedule rules.
+    update: text => { context = boot(text); },
     storeReady: () => context.ABEMACommentStore.ready(),
     storedComments: () => env.comments(),
     install: details => installed.forEach(callback => callback(details)),
@@ -345,7 +353,7 @@ test('explicitly saving identical settings restarts a manually stopped window', 
   assert.equal(h.tabs.size, 1);
 });
 
-test('daily NEWS and CNNj start without title matching and each stop at their own Japan-time end', async () => {
+test('the 報道ステーション slot (Tue-Sat) and daily CNNj start without title matching and stop at their own Japan-time end', async () => {
   const oldZone = process.env.TZ;
   process.env.TZ = 'America/Los_Angeles';
   try {
@@ -354,28 +362,34 @@ test('daily NEWS and CNNj start without title matching and each stop at their ow
     // Simulate upgrading an existing settings object: missing preset fields use the new defaults.
     delete h.data.autoProgramSettings.newsEnabled;
     delete h.data.autoProgramSettings.cnnEnabled;
-    h.setTime(new Date('2026-10-10T15:00:00Z')); // Sunday 00:00 JST
+    // Sunday and Monday 00:01 JST follow no weekday broadcast, so the slot stays closed.
+    h.setTime(new Date('2026-10-10T15:01:00Z')); // Sunday 00:01 JST
     await h.tick(); assert.equal(h.created.length, 0);
-    h.setTime(new Date('2026-10-10T15:01:00Z'));
+    h.setTime(new Date('2026-10-11T15:01:00Z')); // Monday 00:01 JST
+    await h.tick(); assert.equal(h.created.length, 0);
+    h.setTime(new Date('2026-10-12T15:00:00Z')); // Tuesday 00:00 JST
+    await h.tick(); assert.equal(h.created.length, 0);
+    h.setTime(new Date('2026-10-12T15:01:00Z'));
     await h.tick();
     assert.equal(h.data.autoProgramSession.active, true);
-    assert.equal(h.data.autoProgramSession.windowKey, 'news:2026-10-11');
+    assert.equal(h.data.autoProgramSession.windowKey, 'news:2026-10-13');
     assert.equal(h.data.autoProgramStatus.detection.timed, true);
+    assert.match(h.data.autoProgramStatus.message, /報道ステーション/);
     assert.equal(h.panelRequests.length, 1);
-    h.setTime(new Date('2026-10-10T16:19:59Z'));
+    h.setTime(new Date('2026-10-12T16:19:59Z'));
     await h.tick(); assert.equal(h.data.captureEnabled, true);
-    h.setTime(new Date('2026-10-10T16:20:00Z'));
+    h.setTime(new Date('2026-10-12T16:20:00Z'));
     await h.tick(); assert.equal(h.data.captureEnabled, false); assert.equal(h.tabs.size, 0);
-    h.setTime(new Date('2026-10-11T06:59:59Z'));
+    h.setTime(new Date('2026-10-13T06:59:59Z'));
     await h.tick(); assert.equal(h.created.length, 1);
-    h.setTime(new Date('2026-10-11T07:00:00Z'));
+    h.setTime(new Date('2026-10-13T07:00:00Z'));
     await h.tick();
-    assert.equal(h.data.autoProgramSession.windowKey, 'cnn:2026-10-11');
+    assert.equal(h.data.autoProgramSession.windowKey, 'cnn:2026-10-13');
     assert.equal(h.data.captureEnabled, true);
     assert.match(h.data.autoProgramStatus.message, /CNNj/);
-    h.setTime(new Date('2026-10-11T07:19:59Z'));
+    h.setTime(new Date('2026-10-13T07:19:59Z'));
     await h.tick(); assert.equal(h.data.captureEnabled, true);
-    h.setTime(new Date('2026-10-11T07:20:00Z'));
+    h.setTime(new Date('2026-10-13T07:20:00Z'));
     await h.tick(); assert.equal(h.data.captureEnabled, false); assert.equal(h.tabs.size, 0);
     assert.equal(h.created.length, 2);
   } finally { process.env.TZ = oldZone; }
@@ -602,4 +616,100 @@ test('manual start takes over a waiting automatic session without closing its pa
   assert.equal(h.data.autoProgramSession, null);
   assert.equal(h.tabs.size, 1);
   assert.equal(h.created.length, 1);
+});
+
+const schedulesSource = fs.readFileSync(path.join(__dirname, '../auto-program-schedules.js'), 'utf8');
+
+test('the initial settings watch only the timed 報道ステーション slot and stop it at 01:20', async () => {
+  const h = harness({ capture: false });
+  h.data.autoProgramSettings = { enabled: true, cnnEnabled: false }; // a new install that only turned automation on
+  h.setTime(new Date(2026, 9, 13, 0, 0)); // Tuesday 00:00 JST
+  await h.tick();
+  assert.equal(h.created.length, 0, 'the empty program-name slot is not monitored');
+  h.setTime(new Date(2026, 9, 13, 0, 1));
+  await h.tick();
+  assert.equal(h.data.autoProgramSession.windowKey, 'news:2026-10-13');
+  assert.equal(h.data.autoProgramStatus.message.match(/報道ステーション/g).length, 1);
+  h.setTime(new Date(2026, 9, 13, 1, 19));
+  await h.tick(); assert.equal(h.data.captureEnabled, true);
+  h.setTime(new Date(2026, 9, 13, 1, 20));
+  await h.tick();
+  assert.equal(h.data.captureEnabled, false);
+  assert.equal(h.tabs.size, 0);
+  h.setTime(new Date(2026, 9, 13, 1, 59));
+  await h.tick();
+  assert.equal(h.created.length, 1, 'nothing reopens before 02:00');
+});
+
+test('an empty program name is skipped even by a forced check', async () => {
+  const h = harness({ capture: false, settings: { keyword: '   ', primaryEnabled: true } });
+  h.setTime(new Date(2026, 9, 11, 12, 0)); // Sunday noon, outside every slot
+  await h.tick({ force: true });
+  // A forced check still opens the timed slots, but never the unnamed program slot.
+  const keys = h.data.autoProgramSession?.windowKeys || [];
+  assert.ok(keys.length > 0);
+  assert.ok(keys.every(key => /^(news|cnn):/.test(key)), keys.join(', '));
+  assert.notEqual(h.data.autoProgramSession.keyword.trim(), '');
+});
+
+test('a recording started by the old daily NEWS slot ends on Sunday and Monday after the update, but continues Tuesday to Saturday', async () => {
+  const oldDaily = schedulesSource.replace('days: HOSUTE_DAYS', 'days: daily');
+  assert.notEqual(oldDaily, schedulesSource);
+  for (const [date, continues] of [[new Date(2026, 9, 12, 0, 25), false], [new Date(2026, 9, 13, 0, 25), true]]) {
+    const h = harness({ capture: false, settings: { primaryEnabled: false, newsEnabled: true }, schedules: oldDaily });
+    h.setTime(date);
+    await h.tick();
+    assert.equal(h.data.captureEnabled, true, 'the old version is recording');
+    const tabId = h.data.autoProgramSession.tabId;
+    h.update(schedulesSource); // the extension is updated and its worker restarts
+    h.setTime(new Date(date.getTime() + 60000));
+    await h.tick();
+    if (continues) {
+      assert.equal(h.data.autoProgramSession.tabId, tabId);
+      assert.equal(h.data.captureEnabled, true);
+    } else {
+      // Sunday and Monday are no longer slot days, so the recording ends at the next check.
+      assert.equal(h.data.autoProgramSession, null);
+      assert.equal(h.data.captureEnabled, false);
+      assert.equal(h.tabs.size, 0);
+    }
+  }
+});
+
+test('settings saved without a program name keep a Tuesday recording across the update and end it at 01:20', async () => {
+  // The previous version filled a missing program name with 報道ステーション.
+  const oldVersion = schedulesSource.replace("keyword: '', url: NEWS_URL", "keyword: '報道ステーション', url: NEWS_URL");
+  assert.notEqual(oldVersion, schedulesSource);
+  const h = harness({ capture: false, schedules: oldVersion });
+  h.data.autoProgramSettings = { enabled: true, newsEnabled: true, primaryEnabled: true };
+  h.setTime(new Date(2026, 9, 13, 0, 25)); // Tuesday
+  await h.tick();
+  const before = structuredClone(h.data.autoProgramSession);
+  assert.equal(h.data.captureEnabled, true);
+  assert.match(before.settingsKey, /報道ステーション/);
+  h.update(schedulesSource); // the extension is updated and its worker restarts
+  h.setTime(new Date(2026, 9, 13, 0, 26));
+  await h.tick();
+  assert.equal(h.created.length, 1, 'no new tab');
+  assert.equal(h.removed.length, 0);
+  assert.equal(h.data.autoProgramSession.tabId, before.tabId);
+  assert.equal(h.data.autoProgramSession.startedAt, before.startedAt);
+  assert.equal(h.data.captureEnabled, true);
+  // The program-name slot is now empty, so the recording ends with the timed slot.
+  h.setTime(new Date(2026, 9, 13, 1, 20));
+  await h.tick();
+  assert.equal(h.data.autoProgramSession, null);
+  assert.equal(h.data.captureEnabled, false);
+  assert.equal(h.tabs.size, 0);
+});
+
+test('a settings change made by the user still switches the recording', async () => {
+  const h = harness({ capture: false, settings: { primaryEnabled: false, newsEnabled: true, keyword: '' } });
+  h.setTime(new Date(2026, 9, 13, 0, 25));
+  await h.tick();
+  const tabId = h.data.autoProgramSession.tabId;
+  await h.local.set({ autoProgramSettings: { ...h.data.autoProgramSettings, newsStartTime: '00:02' } });
+  h.setTime(new Date(2026, 9, 13, 0, 26));
+  await h.tick();
+  assert.notEqual(h.data.autoProgramSession.tabId, tabId, 'a real settings change still switches the recording');
 });
