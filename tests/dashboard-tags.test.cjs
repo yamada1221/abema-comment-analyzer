@@ -1491,3 +1491,21 @@ test('an empty program name is shown, saved, transferred and checked as empty', 
     assert.match(el('autoProgramStatus').textContent, /番組名を入力/);
   } finally { page.close(); }
 });
+
+test('the program-name slot needs a day only when it has a name', async () => {
+  const store = storage({ autoProgramSettings: { enabled: true, primaryEnabled: true, keyword: '' } });
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    w.chrome.runtime.sendMessage = async () => ({ ok: true });
+    w.document.querySelectorAll('.autoProgramDay').forEach(cb => { cb.checked = false; });
+    await el('saveAutoProgram').onclick(); await settle();
+    assert.equal(el('autoProgramSaved').textContent.includes('監視曜日'), false);
+    assert.deepEqual(store.state.autoProgramSettings.days, []);
+    assert.equal(store.state.autoProgramSettings.primaryEnabled, true);
+    el('autoProgramKeyword').value = '別の番組';
+    await el('saveAutoProgram').onclick(); await settle();
+    assert.match(el('autoProgramSaved').textContent, /監視曜日を1つ以上/);
+    assert.equal(store.state.autoProgramSettings.keyword, '');
+  } finally { page.close(); }
+});

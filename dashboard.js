@@ -553,7 +553,7 @@ $('saveAutoProgram').onclick=async()=>{
   let url=$('autoProgramUrl').value.trim();
   try{const u=new URL(url);if(u.protocol!=='https:'||u.hostname!=='abema.tv')throw new Error();url=u.href;}
   catch(_){$('autoProgramSaved').textContent='ABEMAのURLを指定してください';return;}
-  if($('autoProgramPrimaryEnabled').checked&&!days.length){$('autoProgramSaved').textContent='監視曜日を1つ以上選んでください';return;}
+  if($('autoProgramPrimaryEnabled').checked&&$('autoProgramKeyword').value.trim()&&!days.length){$('autoProgramSaved').textContent='監視曜日を1つ以上選んでください';return;}
   const settings={enabled:$('autoProgramEnabled').checked,primaryEnabled:$('autoProgramPrimaryEnabled').checked,
     keyword:$('autoProgramKeyword').value.trim(),url,days,
     startTime:$('autoProgramStart').value||'00:00',endTime:$('autoProgramEnd').value||'02:00',

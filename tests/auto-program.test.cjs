@@ -16,7 +16,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-function harness({ capture = true, initialTabs = [], settings = {}, readState, legacyComments } = {}) {
+function harness({ capture = true, initialTabs = [], settings = {}, readState, legacyComments, schedules } = {}) {
   const data = {
     autoProgramSettings: {
       enabled: true, keyword: '報道ステーション', url: TARGET,
@@ -56,6 +56,9 @@ function harness({ capture = true, initialTabs = [], settings = {}, readState, l
     constructor(...args) { super(...(args.length ? args : [now])); }
     static now() { return now; }
   }
+  // Each boot is a fresh service worker over the same storage and tabs, as after an update.
+  const boot = schedulesText => {
+  changed.length = 0; messages.length = 0; alarms.length = 0; installed.length = 0;
   const context = vm.createContext({
     console, URL, Date: Clock, setTimeout, clearTimeout,
     importScripts() {},
@@ -83,9 +86,12 @@ function harness({ capture = true, initialTabs = [], settings = {}, readState, l
     }
   });
   env.install(context);
-  vm.runInContext(fs.readFileSync(path.join(__dirname, '../auto-program-schedules.js'), 'utf8'), context);
+  vm.runInContext(schedulesText || fs.readFileSync(path.join(__dirname, '../auto-program-schedules.js'), 'utf8'), context);
   for (const file of ['user-tags.js', 'comment-tools.js', 'auto-user-tags.js']) vm.runInContext(fs.readFileSync(path.join(__dirname, '..', file), 'utf8'), context);
   vm.runInContext(source, context, { filename: 'background.js' });
+  return context;
+  };
+  let context = boot(schedules);
   const send = message => new Promise((resolve, reject) => {
     const listener = messages[0];
     try {
@@ -94,8 +100,8 @@ function harness({ capture = true, initialTabs = [], settings = {}, readState, l
   });
   return {
     data, tabs, created, removed, updated, panelRequests, local,
-    // Swap the schedule rules in place, as an extension update does.
-    loadSchedules: text => vm.runInContext(text, context),
+    // Restart the service worker with another version of the schedule rules.
+    update: text => { context = boot(text); },
     storeReady: () => context.ABEMACommentStore.ready(),
     storedComments: () => env.comments(),
     install: details => installed.forEach(callback => callback(details)),
@@ -650,13 +656,12 @@ test('a recording started by the old daily NEWS slot ends on Sunday and Monday a
   const oldDaily = schedulesSource.replace('days: HOSUTE_DAYS', 'days: daily');
   assert.notEqual(oldDaily, schedulesSource);
   for (const [date, continues] of [[new Date(2026, 9, 12, 0, 25), false], [new Date(2026, 9, 13, 0, 25), true]]) {
-    const h = harness({ capture: false, settings: { primaryEnabled: false, newsEnabled: true } });
-    h.loadSchedules(oldDaily);
+    const h = harness({ capture: false, settings: { primaryEnabled: false, newsEnabled: true }, schedules: oldDaily });
     h.setTime(date);
     await h.tick();
     assert.equal(h.data.captureEnabled, true, 'the old version is recording');
     const tabId = h.data.autoProgramSession.tabId;
-    h.loadSchedules(schedulesSource); // the extension is updated
+    h.update(schedulesSource); // the extension is updated and its worker restarts
     h.setTime(new Date(date.getTime() + 60000));
     await h.tick();
     if (continues) {
@@ -669,4 +674,42 @@ test('a recording started by the old daily NEWS slot ends on Sunday and Monday a
       assert.equal(h.tabs.size, 0);
     }
   }
+});
+
+test('settings saved without a program name keep a Tuesday recording across the update and end it at 01:20', async () => {
+  // The previous version filled a missing program name with 報道ステーション.
+  const oldVersion = schedulesSource.replace("keyword: '', url: NEWS_URL", "keyword: '報道ステーション', url: NEWS_URL");
+  assert.notEqual(oldVersion, schedulesSource);
+  const h = harness({ capture: false, schedules: oldVersion });
+  h.data.autoProgramSettings = { enabled: true, newsEnabled: true, primaryEnabled: true };
+  h.setTime(new Date(2026, 9, 13, 0, 25)); // Tuesday
+  await h.tick();
+  const before = structuredClone(h.data.autoProgramSession);
+  assert.equal(h.data.captureEnabled, true);
+  assert.match(before.settingsKey, /報道ステーション/);
+  h.update(schedulesSource); // the extension is updated and its worker restarts
+  h.setTime(new Date(2026, 9, 13, 0, 26));
+  await h.tick();
+  assert.equal(h.created.length, 1, 'no new tab');
+  assert.equal(h.removed.length, 0);
+  assert.equal(h.data.autoProgramSession.tabId, before.tabId);
+  assert.equal(h.data.autoProgramSession.startedAt, before.startedAt);
+  assert.equal(h.data.captureEnabled, true);
+  // The program-name slot is now empty, so the recording ends with the timed slot.
+  h.setTime(new Date(2026, 9, 13, 1, 20));
+  await h.tick();
+  assert.equal(h.data.autoProgramSession, null);
+  assert.equal(h.data.captureEnabled, false);
+  assert.equal(h.tabs.size, 0);
+});
+
+test('a settings change made by the user still switches the recording', async () => {
+  const h = harness({ capture: false, settings: { primaryEnabled: false, newsEnabled: true, keyword: '' } });
+  h.setTime(new Date(2026, 9, 13, 0, 25));
+  await h.tick();
+  const tabId = h.data.autoProgramSession.tabId;
+  await h.local.set({ autoProgramSettings: { ...h.data.autoProgramSettings, newsStartTime: '00:02' } });
+  h.setTime(new Date(2026, 9, 13, 0, 26));
+  await h.tick();
+  assert.notEqual(h.data.autoProgramSession.tabId, tabId, 'a real settings change still switches the recording');
 });
