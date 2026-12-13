@@ -140,7 +140,7 @@ function clearLearningPreview() {
   learningResult = null;
   learningLastRun = 0;
 }
-function renderLearningCandidates(settings, force = false) {
+function renderLearningCandidates(settings, force = false, drawCached = true) {
   const box = $('learningCandidates'), status = $('learningStatus');
   const cfg = {...DEFAULT_MODERATION, ...(settings || {})};
   if (!cfg.learningEnabled) {
@@ -163,9 +163,13 @@ function renderLearningCandidates(settings, force = false) {
       if (learningRequest !== request) return;
       learningRequest = null;
       learningResult = result?.ok ? result : {ready:false, reason:`学習型ミュートの分析に失敗しました: ${result?.error || '応答がありません'}`};
-      drawLearningCandidates(cfg);
+      // Like the comment lists, wait while text is selected so a copy is not lost.
+      if (textSelectedInPage()) learningDrawHeld = cfg; else { learningDrawHeld = null; drawLearningCandidates(cfg); }
     });
   }
+  // Automatic refreshes after new comments only ask for a new answer when due; the
+  // answer draws itself, so the cached one is not redrawn every time.
+  if (!drawCached) return;
   if (!learningResult) {
     box.innerHTML = '';
     status.textContent = '学習型ミュートの候補を分析しています…';
@@ -482,7 +486,9 @@ async function reloadCommentRange(){commentsResetVersion++;await refreshStoredCo
 // The window controls follow storage only when the saved value changes (here or in
 // another page), so a refresh never undoes what the user is typing.
 let lastStoredWindowMinutes=null;
-async function load(renderForms=true){const previewVersion=learningInputVersion;const d=await chrome.storage.local.get(['mutedUsers','learningAutoMutedUsers','analysisWindowMinutes','historyLoadProgress','commentPanelOpenStatus','moderationSettings','autoMuteLog','autoProgramSettings','autoProgramStatus','userTags','learningSelectedSamples','entitlement','autoTagSettings','backgroundCaptureStatus']);autoTagSettings=d.autoTagSettings;renderBackgroundCapture(d.backgroundCaptureStatus);entitlement=d.entitlement;learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(d.learningSelectedSamples);userTags=ABEMAUserTags.normalizeMap(d.userTags);mutedUsers=(d.mutedUsers||[]).map(String);learningAutoMutedUsers=(d.learningAutoMutedUsers||[]).map(String);const storedWindow=Math.min(MAX_WINDOW_MINUTES,Math.max(1,Number(d.analysisWindowMinutes)||60));if(storedWindow!==lastStoredWindowMinutes){lastStoredWindowMinutes=storedWindow;windowMinutes=storedWindow;syncControlsFromMinutes(windowMinutes);}await refreshStoredComments();renderHistoryStatus(d.historyLoadProgress);renderCommentPanelOpenStatus(d.commentPanelOpenStatus);if(renderForms){renderModerationSettings(d.moderationSettings);renderAutoProgramSettings(d.autoProgramSettings);}renderAutoProgramStatus(d.autoProgramStatus);renderAutoMuteLog(d.autoMuteLog);renderSelectedLearningSamples();if(previewVersion===learningInputVersion)renderLearningCandidates(d.moderationSettings);if(renderForms)applyFilter();else redrawUnlessSelecting();}
+// Settings of the last full load, and a candidate answer waiting for a selection to end.
+let lastLearningSettings,learningDrawHeld=null;
+async function load(renderForms=true){const previewVersion=learningInputVersion;const d=await chrome.storage.local.get(['mutedUsers','learningAutoMutedUsers','analysisWindowMinutes','historyLoadProgress','commentPanelOpenStatus','moderationSettings','autoMuteLog','autoProgramSettings','autoProgramStatus','userTags','learningSelectedSamples','entitlement','autoTagSettings','backgroundCaptureStatus']);autoTagSettings=d.autoTagSettings;renderBackgroundCapture(d.backgroundCaptureStatus);entitlement=d.entitlement;learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(d.learningSelectedSamples);userTags=ABEMAUserTags.normalizeMap(d.userTags);mutedUsers=(d.mutedUsers||[]).map(String);learningAutoMutedUsers=(d.learningAutoMutedUsers||[]).map(String);const storedWindow=Math.min(MAX_WINDOW_MINUTES,Math.max(1,Number(d.analysisWindowMinutes)||60));if(storedWindow!==lastStoredWindowMinutes){lastStoredWindowMinutes=storedWindow;windowMinutes=storedWindow;syncControlsFromMinutes(windowMinutes);}await refreshStoredComments();renderHistoryStatus(d.historyLoadProgress);renderCommentPanelOpenStatus(d.commentPanelOpenStatus);if(renderForms){renderModerationSettings(d.moderationSettings);renderAutoProgramSettings(d.autoProgramSettings);}renderAutoProgramStatus(d.autoProgramStatus);renderAutoMuteLog(d.autoMuteLog);renderSelectedLearningSamples();lastLearningSettings=d.moderationSettings;if(previewVersion===learningInputVersion)renderLearningCandidates(d.moderationSettings);if(renderForms)applyFilter();else redrawUnlessSelecting();}
 function applyFilter(){const anchor=analysisAnchor(),span=windowMinutes*60000;comments=storedComments.filter(c=>{const t=commentTime(c);return t&&anchor-t>=0&&anchor-t<=span;});render();}
 function groups(){const m=new Map();for(const c of comments){const u=String(c.userId||'unknown');if(!m.has(u))m.set(u,[]);m.get(u).push(c);}return[...m].map(([userId,list])=>({userId,list,count:list.length})).sort((a,b)=>b.count-a.count);}
 function avgGap(list){if(list.length<2)return'-';const t=list.map(commentTime).sort((a,b)=>a-b);let s=0;for(let i=1;i<t.length;i++)s+=t[i]-t[i-1];const sec=s/(t.length-1)/1000;return sec<60?`${sec.toFixed(1)}秒`:`${(sec/60).toFixed(1)}分`;}
@@ -583,21 +589,24 @@ function scheduleCommentRefresh(){
 }
 // New comments only change the comment view: read them and redraw, without reloading
 // settings or touching the controls the user may be editing.
-async function refreshCommentView(){await refreshStoredComments();redrawUnlessSelecting();}
+async function refreshCommentView(){await refreshStoredComments();redrawUnlessSelecting();
+  // New comments can make new learned-mute candidates (review on #41): ask again when
+  // the 10-second interval has passed, with the settings of the last full load.
+  if(lastLearningSettings!==undefined)renderLearningCandidates(lastLearningSettings,false,false);}
 // A redraw replaces the lists, which drops a text selection the user is making or
 // about to copy. Hold automatic redraws while text in the page is selected, and redraw
 // once the selection is gone.
 let redrawHeld=false;
 function textSelectedInPage(){const sel=document.getSelection();return !!(sel&&sel.rangeCount&&!sel.isCollapsed&&String(sel).trim()&&document.querySelector('main')?.contains(sel.anchorNode));}
 function redrawUnlessSelecting(){if(textSelectedInPage()){redrawHeld=true;return;}redrawHeld=false;applyFilter();}
-document.addEventListener('selectionchange',()=>{if(redrawHeld&&!textSelectedInPage())redrawUnlessSelecting();});
+document.addEventListener('selectionchange',()=>{if(textSelectedInPage())return;if(redrawHeld)redrawUnlessSelecting();if(learningDrawHeld){const cfg=learningDrawHeld;learningDrawHeld=null;drawLearningCandidates(cfg);}});
 $('refresh').onclick=()=>load();$('userSearch').oninput=()=>{userLimit=200;renderUsers(groups());};$('exportJson').onclick=()=>download('abema-comments.json',jsonArrayParts(comments,c=>({...c,userTags:[...ABEMAUserTags.get(userTags,String(c.userId))]})),'application/json');$('exportCsv').onclick=()=>{
   const values=comments.map(c=>[
     new Date(commentTime(c)).toISOString(),c.userId,c.message,c.pageTitle,
     JSON.stringify(ABEMAUserTags.get(userTags,String(c.userId)))
   ]);
   download('abema-comments.csv',ABEMACsvExport.parts(values),'text/csv;charset=utf-8');
-};chrome.storage.onChanged.addListener((c,a)=>{if(a!=='local')return;if(c.entitlement||c.learningMemoryRevision||c.learningSelectedSamples||c.mutedUsers||c.learningAutoMutedUsers||c.moderationSettings||c.lastTransferImportAt){learningInputVersion++;clearLearningPreview();}const revision=c[ABEMACommentStore.REVISION_KEY]?.newValue;if(revision){if(revision.kind==='reset'){commentsResetVersion++;load(false);}else scheduleCommentRefresh();}if(c.lastTransferImportAt||c.entitlement||c.mutedUsers||c.learningAutoMutedUsers||c.autoMuteLog||c.userTags||c.learningMemoryRevision||c.learningSelectedSamples||c.autoTagSettings)load(false);if(c.moderationSettings)load(true);if(c.backgroundCaptureStatus)renderBackgroundCapture(c.backgroundCaptureStatus.newValue);if(c.autoProgramSettings)renderAutoProgramSettings(c.autoProgramSettings.newValue);if(c.autoProgramStatus)renderAutoProgramStatus(c.autoProgramStatus.newValue);if(c.historyLoadProgress)renderHistoryStatus(c.historyLoadProgress.newValue);if(c.commentPanelOpenStatus)renderCommentPanelOpenStatus(c.commentPanelOpenStatus.newValue);});
+};chrome.storage.onChanged.addListener((c,a)=>{if(a!=='local')return;if(c.entitlement||c.learningMemoryRevision||c.learningSelectedSamples||c.mutedUsers||c.learningAutoMutedUsers||c.moderationSettings||c.lastTransferImportAt){learningInputVersion++;clearLearningPreview();}const revision=c[ABEMACommentStore.REVISION_KEY]?.newValue;if(revision){if(revision.kind==='reset'){commentsResetVersion++;load(false);}else scheduleCommentRefresh();}if(c.lastTransferImportAt||c.entitlement||c.mutedUsers||c.learningAutoMutedUsers||c.autoMuteLog||c.userTags||c.learningMemoryRevision||c.learningSelectedSamples||c.autoTagSettings||c.analysisWindowMinutes)load(false);if(c.moderationSettings)load(true);if(c.backgroundCaptureStatus)renderBackgroundCapture(c.backgroundCaptureStatus.newValue);if(c.autoProgramSettings)renderAutoProgramSettings(c.autoProgramSettings.newValue);if(c.autoProgramStatus)renderAutoProgramStatus(c.autoProgramStatus.newValue);if(c.historyLoadProgress)renderHistoryStatus(c.historyLoadProgress.newValue);if(c.commentPanelOpenStatus)renderCommentPanelOpenStatus(c.commentPanelOpenStatus.newValue);});
 
 let userTags = {};
 let tagEditorUser = null;

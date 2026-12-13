@@ -1299,3 +1299,48 @@ test('refreshes after new comments keep the window being edited and a text selec
     assert.equal(el('windowValue').value, '2');
   } finally { page.close(); }
 });
+
+test('new comments alone refresh learned-mute candidates once the interval has passed', async () => {
+  const store = fixture(data => ({ ...data, moderationSettings: { learningEnabled: true } }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    let answer = { ok: true, ready: true, mode: 'muted-users', trainingUsers: 3, normalUsers: 5, candidateCount: 0, candidates: [] };
+    let previews = 0;
+    w.chrome.runtime.sendMessage = async message => {
+      if (message.type === 'PREVIEW_LEARNING_CANDIDATES') { previews++; return answer; }
+      return { ok: true };
+    };
+    await store.local.set({ learningSelectedSamples: { version: 1, samples: [] } }); await settle(); await settle();
+    assert.match(el('learningStatus').textContent, /候補 0人/);
+    // The service worker now finds a candidate among new comments.
+    answer = { ...answer, candidateCount: 1, candidates: [{ userId: 'new-user', score: 0.6, commentCount: 3, patterns: [] }] };
+    const realNow = Date.now, start = realNow();
+    w.Date.now = () => start + 11000; // the 10-second interval has passed
+    try {
+      await w.ABEMACommentStore.append([{ id: 'n1', userId: 'new-user', message: '一致する投稿', createdAtMs: realNow() }]);
+      await new Promise(resolve => setTimeout(resolve, 2500)); await settle(); await settle();
+    } finally { w.Date.now = realNow; }
+    assert.match(el('learningStatus').textContent, /候補 1人/);
+    assert.match(el('learningCandidates').textContent, /new-user/);
+  } finally { page.close(); }
+});
+
+test('a window applied in another dashboard updates this one, controls and chart', async () => {
+  const now = Date.now();
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: [
+    { id: 'h', userId: 'user-a', message: '90分前', createdAtMs: now - 90 * 60000 },
+    { id: 'r', userId: 'user-b', message: '最近', createdAtMs: now - 1000 }
+  ] }));
+  const first = await dashboard(store), second = await dashboard(store);
+  try {
+    assert.equal(second.el('total').textContent, '1');
+    first.el('windowValue').value = '2'; first.el('windowUnit').value = '60';
+    await first.el('applyWindow').onclick(); await settle(); await settle();
+    assert.equal(store.state.analysisWindowMinutes, 120);
+    assert.equal(second.el('windowValue').value, '2');
+    assert.equal(second.el('windowUnit').value, '60');
+    assert.equal(second.el('total').textContent, '2');
+    assert.match(second.el('timelineTitle').textContent, /2時間/);
+  } finally { first.close(); second.close(); }
+});
