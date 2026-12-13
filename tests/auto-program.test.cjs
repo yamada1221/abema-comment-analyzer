@@ -345,7 +345,7 @@ test('explicitly saving identical settings restarts a manually stopped window', 
   assert.equal(h.tabs.size, 1);
 });
 
-test('daily NEWS and CNNj start without title matching and each stop at their own Japan-time end', async () => {
+test('the 報道ステーション slot (Tue-Sat) and daily CNNj start without title matching and stop at their own Japan-time end', async () => {
   const oldZone = process.env.TZ;
   process.env.TZ = 'America/Los_Angeles';
   try {
@@ -354,28 +354,34 @@ test('daily NEWS and CNNj start without title matching and each stop at their ow
     // Simulate upgrading an existing settings object: missing preset fields use the new defaults.
     delete h.data.autoProgramSettings.newsEnabled;
     delete h.data.autoProgramSettings.cnnEnabled;
-    h.setTime(new Date('2026-10-10T15:00:00Z')); // Sunday 00:00 JST
+    // Sunday and Monday 00:01 JST follow no weekday broadcast, so the slot stays closed.
+    h.setTime(new Date('2026-10-10T15:01:00Z')); // Sunday 00:01 JST
     await h.tick(); assert.equal(h.created.length, 0);
-    h.setTime(new Date('2026-10-10T15:01:00Z'));
+    h.setTime(new Date('2026-10-11T15:01:00Z')); // Monday 00:01 JST
+    await h.tick(); assert.equal(h.created.length, 0);
+    h.setTime(new Date('2026-10-12T15:00:00Z')); // Tuesday 00:00 JST
+    await h.tick(); assert.equal(h.created.length, 0);
+    h.setTime(new Date('2026-10-12T15:01:00Z'));
     await h.tick();
     assert.equal(h.data.autoProgramSession.active, true);
-    assert.equal(h.data.autoProgramSession.windowKey, 'news:2026-10-11');
+    assert.equal(h.data.autoProgramSession.windowKey, 'news:2026-10-13');
     assert.equal(h.data.autoProgramStatus.detection.timed, true);
+    assert.match(h.data.autoProgramStatus.message, /報道ステーション/);
     assert.equal(h.panelRequests.length, 1);
-    h.setTime(new Date('2026-10-10T16:19:59Z'));
+    h.setTime(new Date('2026-10-12T16:19:59Z'));
     await h.tick(); assert.equal(h.data.captureEnabled, true);
-    h.setTime(new Date('2026-10-10T16:20:00Z'));
+    h.setTime(new Date('2026-10-12T16:20:00Z'));
     await h.tick(); assert.equal(h.data.captureEnabled, false); assert.equal(h.tabs.size, 0);
-    h.setTime(new Date('2026-10-11T06:59:59Z'));
+    h.setTime(new Date('2026-10-13T06:59:59Z'));
     await h.tick(); assert.equal(h.created.length, 1);
-    h.setTime(new Date('2026-10-11T07:00:00Z'));
+    h.setTime(new Date('2026-10-13T07:00:00Z'));
     await h.tick();
-    assert.equal(h.data.autoProgramSession.windowKey, 'cnn:2026-10-11');
+    assert.equal(h.data.autoProgramSession.windowKey, 'cnn:2026-10-13');
     assert.equal(h.data.captureEnabled, true);
     assert.match(h.data.autoProgramStatus.message, /CNNj/);
-    h.setTime(new Date('2026-10-11T07:19:59Z'));
+    h.setTime(new Date('2026-10-13T07:19:59Z'));
     await h.tick(); assert.equal(h.data.captureEnabled, true);
-    h.setTime(new Date('2026-10-11T07:20:00Z'));
+    h.setTime(new Date('2026-10-13T07:20:00Z'));
     await h.tick(); assert.equal(h.data.captureEnabled, false); assert.equal(h.tabs.size, 0);
     assert.equal(h.created.length, 2);
   } finally { process.env.TZ = oldZone; }

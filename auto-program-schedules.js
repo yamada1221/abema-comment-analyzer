@@ -1,6 +1,9 @@
 (function (root) {
   'use strict';
   const NEWS_URL = 'https://abema.tv/now-on-air/abema-news';
+  // 報道ステーション on ABEMA NEWS: Tuesday–Saturday 00:01–01:20 Japan time (the night after
+  // each weekday broadcast). The settings keys stay news* so saved settings keep working.
+  const HOSUTE_DAYS = [2, 3, 4, 5, 6];
   const DEFAULTS = {
     enabled: false, primaryEnabled: true,
     keyword: '報道ステーション', url: NEWS_URL, days: [2, 3, 4, 5, 6],
@@ -37,8 +40,8 @@
     const daily = [0, 1, 2, 3, 4, 5, 6];
     return [
       { ...s, id: 'primary', label: s.keyword, enabled: s.primaryEnabled, timed: false },
-      { ...s, id: 'news', label: 'ABEMA NEWSチャンネル', keyword: '', url: NEWS_URL,
-        enabled: s.newsEnabled, days: daily, startTime: s.newsStartTime, endTime: s.newsEndTime, timed: true },
+      { ...s, id: 'news', label: '報道ステーション', keyword: '', url: NEWS_URL,
+        enabled: s.newsEnabled, days: HOSUTE_DAYS, startTime: s.newsStartTime, endTime: s.newsEndTime, timed: true },
       { ...s, id: 'cnn', label: 'CNNj', keyword: '', url: NEWS_URL,
         enabled: s.cnnEnabled, days: daily, startTime: s.cnnStartTime, endTime: s.cnnEndTime, timed: true }
     ];
