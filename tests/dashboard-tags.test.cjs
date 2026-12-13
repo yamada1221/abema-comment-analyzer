@@ -689,7 +689,9 @@ test('browse earlier days and a fixed JST time without incoming comments moving 
     assert.equal(page.el('total').textContent,'1');
     await page.el('showAllHistory').onclick();
     assert.equal(page.el('total').textContent,'2');
-    assert.equal(page.el('windowUnit').value,'1440');
+    // Everything is on screen: the period field shows "すべて" instead of a length.
+    assert.equal(page.el('windowValue').value,'');
+    assert.equal(page.el('windowValue').placeholder,'すべて');
     page.el('historyAnchor').value='2026-09-21T01:00';
     page.el('windowValue').value='1';page.el('windowUnit').value='60';
     await page.el('applyWindow').onclick();
@@ -1078,7 +1080,8 @@ test('the dashboard reads only the period it shows and reloads when the anchor o
     const getRange = w.ABEMACommentStore.getRange, getAll = w.ABEMACommentStore.getAll;
     w.ABEMACommentStore.getRange = async (...args) => { const out = await getRange(...args); read.push(...out.map(c => c.id)); return out; };
     w.ABEMACommentStore.getAll = () => { throw new Error('the dashboard must not read the whole history'); };
-    await el('showAllHistory').onclick(); await settle();
+    el('windowValue').value = '30'; el('windowUnit').value = '1440';
+    await el('applyWindow').onclick(); await settle();
     assert.deepEqual(read, ['recent'], 'history older than the windows is not read');
     // The summary still describes the whole stored history.
     assert.match(el('availableSpan').textContent, /\/ 2件 \//);
@@ -1151,7 +1154,8 @@ test('a one-hour view reads one hour; widening the window reads more', async () 
     await store.local.set({ comments }); await settle(); await settle();
     assert.deepEqual(read, ['recent']);
     read = [];
-    await el('showAllHistory').onclick(); await settle();
+    el('windowValue').value = '1'; el('windowUnit').value = '1440';
+    await el('applyWindow').onclick(); await settle();
     assert.deepEqual(read.sort(), ['hours-ago', 'recent']);
     assert.equal(el('total').textContent, '2');
   } finally { page.close(); }
@@ -1587,5 +1591,109 @@ test('a transfer file that fits the limit to the byte leaves no comment out', as
       else assert.match(exact.status, new RegExp(`古いコメント ${k}件は含めていません`));
       assert.match(over.status, new RegExp(`古いコメント ${k + 1}件は含めていません`));
     }
+  } finally { page.close(); }
+});
+
+// #48: "保存分すべて" shows the whole saved history, not only the 30 days before the
+// newest comment, now that comments are never deleted automatically.
+test('"保存分すべて" shows comments older than 30 days, page by page, and returns to a period on 適用', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: [
+    { id: 'ancient', userId: 'user-old', message: '90日前のコメント', createdAtMs: now - 90 * day },
+    { id: 'month', userId: 'user-a', message: '40日前', createdAtMs: now - 40 * day },
+    { id: 'recent', userId: 'user-b', message: '最近', createdAtMs: now - 1000 }
+  ] }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    assert.equal(el('total').textContent, '1');
+    const getAll = w.ABEMACommentStore.getAll;
+    w.ABEMACommentStore.getAll = () => { throw new Error('the dashboard must read the history in pages'); };
+    await el('showAllHistory').onclick(); await settle();
+    assert.equal(el('total').textContent, '3');
+    assert.match(el('usersBody').textContent, /user-old/);
+    assert.match(el('timelineTitle').textContent, /保存分すべて（約90日）/);
+    assert.equal(el('showAllHistory').getAttribute('aria-pressed'), 'true');
+    assert.match(el('historyRangeStatus').textContent, /すべてのコメント/);
+    // The stored period is left as it was.
+    assert.equal(store.state.analysisWindowMinutes, 60);
+    // Comment search covers the whole history too.
+    el('commentQuery').value = '90日前'; el('commentQuery').oninput();
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert.match(el('commentStatus').textContent, /1件一致 \/ 分析範囲内 3件/);
+    // The period export holds every comment, oldest first.
+    let exported; w.download = (_name, text) => { exported = JSON.parse([].concat(text).join('')); };
+    el('exportJson').onclick();
+    assert.deepEqual(exported.map(c => c.id), ['ancient', 'month', 'recent']);
+    // Reading everything takes seconds with a large history, so a new page opens with
+    // the stored period again.
+    w.ABEMACommentStore.getAll = getAll;
+    const reopened = await dashboard(store);
+    try {
+      assert.equal(reopened.el('total').textContent, '1');
+      assert.equal(reopened.el('windowValue').value, '1');
+    } finally { reopened.close(); }
+    // 適用 with the field left empty goes back to the last period (60 minutes).
+    await el('applyWindow').onclick(); await settle();
+    assert.equal(el('total').textContent, '1');
+    assert.equal(el('windowValue').value, '1'); assert.equal(el('windowUnit').value, '60');
+    assert.equal(el('showAllHistory').getAttribute('aria-pressed'), 'false');
+    assert.equal(el('historyRangeStatus').textContent, '');
+    assert.equal(store.state.analysisWindowMinutes, 60);
+  } finally { page.close(); }
+});
+
+test('applying a period while the whole history is being read stops that read', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: Array.from({ length: 50 }, (_, i) => (
+    { id: `c${i}`, userId: `user-${i}`, message: `${i}`, createdAtMs: now - (49 - i) * day })) }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    const forEachPage = w.ABEMACommentStore.forEachPage;
+    let pages = 0;
+    // Read one comment per page so the read can be overtaken.
+    w.ABEMACommentStore.forEachPage = (callback, options) => forEachPage(list => { pages++; callback(list); }, { ...options, pageSize: 1 });
+    const all = el('showAllHistory').onclick();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    el('windowValue').value = '2'; el('windowUnit').value = '1440';
+    await Promise.all([all, el('applyWindow').onclick()]); await settle();
+    assert.ok(pages < 50, `the whole history was read (${pages} pages)`);
+    assert.equal(el('total').textContent, '3');
+    assert.equal(el('windowValue').value, '2');
+    assert.equal(el('historyRangeStatus').textContent, '');
+  } finally { page.close(); }
+});
+
+test('with the whole history on screen, new comments are read alone and appended without reading everything again', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, comments: [
+    { id: 'ancient', userId: 'user-old', message: '60日前', createdAtMs: now - 60 * day },
+    { id: 'recent', userId: 'user-b', message: '最近', createdAtMs: now - 5000 }
+  ] }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    await el('showAllHistory').onclick(); await settle();
+    assert.equal(el('total').textContent, '2');
+    let fullReads = 0, since = 0;
+    for (const name of ['getAll', 'getRange', 'forEachPage']) {
+      const original = w.ABEMACommentStore[name];
+      w.ABEMACommentStore[name] = (...args) => { fullReads++; return original(...args); };
+    }
+    const getSince = w.ABEMACommentStore.getSince;
+    w.ABEMACommentStore.getSince = (...args) => { since++; return getSince(...args); };
+    await w.ABEMACommentStore.append([{ id: 'live', userId: 'user-c', message: '新着', createdAtMs: now }]);
+    await new Promise(resolve => setTimeout(resolve, 2500)); await settle();
+    assert.equal(el('total').textContent, '3');
+    // A comment saved late with an earlier time still lands in time order.
+    await w.ABEMACommentStore.append([{ id: 'late', userId: 'user-d', message: '遅延', createdAtMs: now - 30 * day - 1 }]);
+    await new Promise(resolve => setTimeout(resolve, 2500)); await settle();
+    assert.equal(el('total').textContent, '4');
+    assert.equal(fullReads, 0, 'automatic refreshes do not read the whole history again');
+    assert.ok(since >= 2);
+    let exported; w.download = (_name, text) => { exported = JSON.parse([].concat(text).join('')); };
+    el('exportJson').onclick();
+    assert.deepEqual(exported.map(c => c.id), ['ancient', 'late', 'recent', 'live']);
   } finally { page.close(); }
 });

@@ -97,15 +97,22 @@
       await ABEMAAutoUserTags.refresh();
       tagDirty = false;
       await load(false);
-      el('autoTagStatus').textContent = next.enabled ? '保存しました。保存履歴からユーザータグを追加しました。' : '自動付与を停止しました。保存済みのタグは保持します。';
+      el('autoTagStatus').textContent = next.enabled ? '保存しました。直近30日（最新10万件まで）の保存コメントからユーザータグを追加しました。' : '自動付与を停止しました。保存済みのタグは保持します。';
     } catch (error) { el('autoTagStatus').textContent = error.message || String(error); }
     finally { controls.forEach(control => control.disabled = false); }
   };
   function refresh(comments, mutedUsers, config, userTags) {
     settings = tools.normalizeTagSettings(config);
     const muteChanged = JSON.stringify(muted) !== JSON.stringify(mutedUsers);
-    rows = comments.map(comment => ({ comment, tags: ABEMAUserTags.get(userTags, String(comment.userId))
-      .map(name => ({ name, reason: '投稿者のユーザータグ' })) }));
+    // One tag list per user, shared by that user's rows (the rows are only read): with
+    // the whole history on screen there are hundreds of thousands of rows (#48).
+    const tagsByUser = new Map();
+    const tagsOf = uid => {
+      let list = tagsByUser.get(uid);
+      if (!list) tagsByUser.set(uid, list = ABEMAUserTags.get(userTags, uid).map(name => ({ name, reason: '投稿者のユーザータグ' })));
+      return list;
+    };
+    rows = comments.map(comment => ({ comment, tags: tagsOf(String(comment.userId)) }));
     muted = [...mutedUsers];
     options(el('commentTagFilter'), [['','すべてのタグ'], ...[...new Set(Object.values(userTags).flat())].sort().map(name=>[name,name])]);
     const channels = new Map();
