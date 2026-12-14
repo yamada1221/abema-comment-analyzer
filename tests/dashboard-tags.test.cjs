@@ -63,6 +63,7 @@ async function dashboard(store, options = {}) {
   w.HTMLElement.prototype.scrollIntoView = () => {};
   w.confirm = () => true;
   if (options.boundsRefreshMs) w.ABEMA_STORE_BOUNDS_REFRESH_MS = options.boundsRefreshMs;
+  if (options.historyPageSize) w.ABEMA_ALL_HISTORY_PAGE_SIZE = options.historyPageSize;
   store.env.install(w);
   for (const file of ['user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'comment-tools.js', 'auto-user-tags.js', 'tag-merge.js', 'learning-preview.js', 'dashboard-explorer.js', 'csv-export.js', 'dashboard.js']) w.eval(fs.readFileSync(path.join(root, file), 'utf8'));
   await w.ABEMADashboardReady;
@@ -1650,10 +1651,10 @@ test('applying a period while the whole history is being read stops that read', 
   const page = await dashboard(store);
   try {
     const { w, el } = page;
-    const forEachPage = w.ABEMACommentStore.forEachPage;
+    const forEachPage = w.ABEMACommentStore.forEachSavedPage;
     let pages = 0;
     // Read one comment per page so the read can be overtaken.
-    w.ABEMACommentStore.forEachPage = (callback, options) => forEachPage(list => { pages++; callback(list); }, { ...options, pageSize: 1 });
+    w.ABEMACommentStore.forEachSavedPage = (callback, options) => forEachPage(list => { pages++; callback(list); }, { ...options, pageSize: 1 });
     const all = el('showAllHistory').onclick();
     await new Promise(resolve => setTimeout(resolve, 0));
     el('windowValue').value = '2'; el('windowUnit').value = '1440';
@@ -1677,7 +1678,7 @@ test('with the whole history on screen, new comments are read alone and appended
     await el('showAllHistory').onclick(); await settle();
     assert.equal(el('total').textContent, '2');
     let fullReads = 0, since = 0;
-    for (const name of ['getAll', 'getRange', 'forEachPage']) {
+    for (const name of ['getAll', 'getRange', 'forEachPage', 'forEachSavedPage']) {
       const original = w.ABEMACommentStore[name];
       w.ABEMACommentStore[name] = (...args) => { fullReads++; return original(...args); };
     }
@@ -1698,6 +1699,115 @@ test('with the whole history on screen, new comments are read alone and appended
   } finally { page.close(); }
 });
 
+// #49 review 3: the whole history used to be read in one readonly transaction, so every
+// save waited until the read ended (live capture lost comments when stopped meanwhile).
+// The dashboard reads pages of 2 here (historyPageSize). The hook only watches: any
+// getAll asking for 2 or more than 1000 records (the page size before this fix) is a page
+// of the whole-history read, and `onPage` runs after it with the ids read so far.
+function hookHistoryPages(onPage) {
+  const { IDBIndex } = require('fake-indexeddb');
+  const getAll = IDBIndex.prototype.getAll;
+  const seen = [];
+  let pages = 0;
+  IDBIndex.prototype.getAll = function (range, count) {
+    const request = getAll.call(this, range, count);
+    if (count === 2 || count > 1000) request.addEventListener('success', () => { seen.push(...request.result.map(r => r.id)); onPage(++pages, seen); });
+    return request;
+  };
+  return () => { IDBIndex.prototype.getAll = getAll; };
+}
+async function waitFor(check, message, ms = 8000) {
+  const end = Date.now() + ms;
+  while (!(await check())) {
+    if (Date.now() > end) assert.fail(message);
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+}
+const byTimeAndId = list => list.map(c => ({ id: c.id, message: c.message, createdAtMs: c.createdAtMs }))
+  .sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0) || String(a.id).localeCompare(String(b.id)));
+
+test('a save made while the whole history is read completes between its pages', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: Array.from({ length: 20 }, (_, i) => (
+    { id: `c${i}`, userId: `user-${i}`, message: `${i}`, createdAtMs: now - (60 - i) * day })) }));
+  const page = await dashboard(store, { historyPageSize: 2 });
+  let saved = null, pagesAfterSave = 0, pagesTotal = 0;
+  const restore = hookHistoryPages(pages => {
+    pagesTotal = pages;
+    if (saved === true) pagesAfterSave++;
+    if (pages === 1) { saved = false; page.w.ABEMACommentStore.append([{ id: 'live', userId: 'user-live', message: '受信', createdAtMs: now }]).then(() => { saved = true; }); }
+  });
+  try {
+    const { el } = page;
+    await el('showAllHistory').onclick(); await settle();
+    assert.ok(pagesAfterSave > 0, `the save waited until the whole history was read (${pagesTotal} pages)`);
+    assert.ok(pagesTotal >= 5, `the read was not paged (${pagesTotal})`);
+    await waitFor(() => el('total').textContent === '21', `the saved comment is not shown (${el('total').textContent})`);
+  } finally { restore(); page.close(); }
+});
+
+test('the whole history read in pages has no duplicates or gaps with saves, re-saves, equal times and late comments', async () => {
+  const day = 86400000, now = Date.now(), same = now - 10 * day;
+  // Seven comments share one time, so pages of 2 split the run; "late" and "late-old"
+  // were saved after newer comments (late arrivals).
+  const initial = [
+    ...Array.from({ length: 6 }, (_, i) => ({ id: `c${i}`, userId: `user-${i}`, message: `${i}`, createdAtMs: now - (50 - i) * day })),
+    ...Array.from({ length: 7 }, (_, i) => ({ id: `same${i}`, userId: 'user-same', message: `同時刻${i}`, createdAtMs: same })),
+    { id: 'late', userId: 'user-late', message: '遅着', createdAtMs: now - 55 * day },
+    { id: 'recent', userId: 'user-r', message: '最近', createdAtMs: now - 1000 },
+    { id: 'late-old', userId: 'user-late', message: '遅着2', createdAtMs: same }
+  ];
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: initial }));
+  const page = await dashboard(store, { historyPageSize: 2 });
+  let writes = null;
+  const restore = hookHistoryPages((pages, seen) => {
+    if (pages !== 2) return;
+    // One re-saved comment was already read, one was not.
+    const read = seen[0], unread = initial.map(c => c.id).find(id => !seen.includes(id));
+    const api = page.w.ABEMACommentStore;
+    writes = Promise.all([
+      api.append([{ id: 'live', userId: 'user-live', message: '新着', createdAtMs: now }]),
+      api.append([{ id: 'late-live', userId: 'user-live', message: '読み込み中の遅着', createdAtMs: same }]),
+      api.append([{ ...initial.find(c => c.id === read), message: '更新済み(読んだ後)' }]),
+      api.append([{ ...initial.find(c => c.id === unread), message: '更新済み(読む前)', createdAtMs: now - 70 * day }])
+    ]);
+  });
+  try {
+    const { w, el } = page;
+    let exported;
+    w.download = (_name, text) => { exported = JSON.parse([].concat(text).join('')); };
+    await el('showAllHistory').onclick();
+    assert.ok(writes, 'no write was made during the read'); await writes; await settle();
+    const expected = byTimeAndId(await store.env.comments());
+    assert.equal(expected.length, 18);
+    await waitFor(() => el('total').textContent === '18', `shown ${el('total').textContent}, stored 18`);
+    el('exportJson').onclick();
+    assert.equal(new Set(exported.map(c => c.id)).size, exported.length, 'a comment is shown twice');
+    assert.deepEqual(byTimeAndId(exported), expected);
+    assert.deepEqual(exported.map(c => c.createdAtMs), [...exported.map(c => c.createdAtMs)].sort((a, b) => a - b));
+  } finally { restore(); page.close(); }
+});
+
+test('a restore while the whole history is read in pages shows only the restored comments', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: Array.from({ length: 12 }, (_, i) => (
+    { id: `old${i}`, userId: `user-${i}`, message: `${i}`, createdAtMs: now - (40 - i) * day })) }));
+  const page = await dashboard(store, { historyPageSize: 2 });
+  const restored = Array.from({ length: 5 }, (_, i) => ({ id: `new${i}`, userId: `user-n${i}`, message: `復元${i}`, createdAtMs: now - (30 - i) * day }));
+  let reset = null;
+  const restore = hookHistoryPages(pages => { if (pages === 2 && !reset) reset = store.local.set({ comments: restored }); });
+  try {
+    const { w, el } = page;
+    let exported;
+    w.download = (_name, text) => { exported = JSON.parse([].concat(text).join('')); };
+    await el('showAllHistory').onclick();
+    assert.ok(reset, 'no restore was made during the read'); await reset; await settle();
+    await waitFor(() => el('total').textContent === '5' && !el('exportJson').disabled, `shown ${el('total').textContent} after the restore`);
+    el('exportJson').onclick();
+    assert.deepEqual(byTimeAndId(exported), byTimeAndId(restored));
+  } finally { restore(); page.close(); }
+});
+
 // #49 review 1: while the whole history is being read, the period exports must not write
 // a list the screen does not show (they used to write [] mid-read).
 test('the period JSON and CSV are off while the whole history is read, and follow the screen afterwards', async () => {
@@ -1711,11 +1821,11 @@ test('the period JSON and CSV are off while the whole history is read, and follo
     let downloads = 0, exported;
     w.download = (_name, content) => { downloads++; exported = [].concat(content).join(''); };
     // Hold the read after its first page.
-    const forEachPage = w.ABEMACommentStore.forEachPage;
+    const forEachPage = w.ABEMACommentStore.forEachSavedPage;
     let release, firstPage;
     const held = new Promise(resolve => { release = resolve; });
     const reached = new Promise(resolve => { firstPage = resolve; });
-    w.ABEMACommentStore.forEachPage = async (callback, options) => {
+    w.ABEMACommentStore.forEachSavedPage = async (callback, options) => {
       const pages = [];
       await forEachPage(list => pages.push(list), { ...options, pageSize: 2 });
       callback(pages[0]); firstPage(); await held;
@@ -1746,11 +1856,11 @@ test('applying a period during the read, or a failed read, leaves the exports ma
     const { w, el } = page;
     let exported;
     w.download = (_name, content) => { exported = JSON.parse([].concat(content).join('')); };
-    const forEachPage = w.ABEMACommentStore.forEachPage;
+    const forEachPage = w.ABEMACommentStore.forEachSavedPage;
     let release, firstPage;
     let held = new Promise(resolve => { release = resolve; });
     let reached = new Promise(resolve => { firstPage = resolve; });
-    w.ABEMACommentStore.forEachPage = async (callback, options) => {
+    w.ABEMACommentStore.forEachSavedPage = async (callback, options) => {
       const pages = [];
       await forEachPage(list => pages.push(list), { ...options, pageSize: 2 });
       callback(pages[0]); firstPage(); await held;
@@ -1767,7 +1877,7 @@ test('applying a period during the read, or a failed read, leaves the exports ma
     el('exportJson').onclick();
     assert.deepEqual(exported.map(c => c.id), ['c3', 'c4', 'c5']);
     // A failed read draws what is left (nothing), says so, and keeps the exports off.
-    w.ABEMACommentStore.forEachPage = async () => { throw new Error('読み取りエラー'); };
+    w.ABEMACommentStore.forEachSavedPage = async () => { throw new Error('読み取りエラー'); };
     exported = null;
     await el('showAllHistory').onclick(); await settle();
     assert.equal(el('total').textContent, '0');
@@ -1776,7 +1886,7 @@ test('applying a period during the read, or a failed read, leaves the exports ma
     el('exportJson').onclick();
     assert.equal(exported, null);
     // Trying again works.
-    w.ABEMACommentStore.forEachPage = forEachPage;
+    w.ABEMACommentStore.forEachSavedPage = forEachPage;
     await el('showAllHistory').onclick(); await settle();
     assert.equal(el('total').textContent, '6');
     assert.equal(el('exportJson').disabled, false);
@@ -1842,11 +1952,11 @@ test('the period typed during the read stays, and a re-read after a restore clea
   const page = await dashboard(store);
   try {
     const { w, el } = page;
-    const forEachPage = w.ABEMACommentStore.forEachPage;
+    const forEachPage = w.ABEMACommentStore.forEachSavedPage;
     let release, firstPage;
     const held = new Promise(resolve => { release = resolve; });
     const reached = new Promise(resolve => { firstPage = resolve; });
-    w.ABEMACommentStore.forEachPage = async (callback, options) => {
+    w.ABEMACommentStore.forEachSavedPage = async (callback, options) => {
       const pages = [];
       await forEachPage(list => pages.push(list), { ...options, pageSize: 1 });
       callback(pages[0]); firstPage(); await held;
@@ -1862,7 +1972,7 @@ test('the period typed during the read stays, and a re-read after a restore clea
     assert.equal(el('windowValue').value, '7');
     assert.equal(el('historyAnchor').value, '2026-12-01T12:00');
     assert.doesNotMatch(el('historyRangeStatus').textContent, /読み込んでいます/);
-    w.ABEMACommentStore.forEachPage = forEachPage;
+    w.ABEMACommentStore.forEachSavedPage = forEachPage;
     // A restore while everything is on screen reads it all again.
     w.ABEMA_TRANSFER_MAX_BYTES = 1024 * 1024;
     const file = JSON.stringify({ format: 'abema-comment-analyzer-transfer', schemaVersion: 6, extensionVersion: '0.13.4', data: {

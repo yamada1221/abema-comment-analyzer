@@ -258,3 +258,43 @@ test('paging reads each record once, even through a long run of equal times', as
   assert.ok(pages.every(page => page.length <= 100));
   assert.ok(fetched <= 2002, `getAll fetched ${fetched} records for 2002`);
 });
+
+// #49 review 3: the dashboard reads the whole history page by page in separate
+// transactions, so a save made meanwhile is not held until the read ends.
+test('forEachSavedPage reads up to a seq in save order, lets saves through between pages, and leaves later saves to getSince', async () => {
+  const now = Date.now();
+  const store = origin().context();
+  await store.ready();
+  // Equal times across page boundaries and a late arrival (older time, saved last).
+  await store.append([...Array.from({ length: 5 }, (_, i) => comment(`same${i}`, 'u', now)), comment('a', 'u', now + 1), comment('late', 'u', now - 5000)]);
+  const start = await store.lastSeq();
+  const ids = [];
+  let saved = false, pagesAfterSave = 0, write;
+  const used = await store.forEachSavedPage(async page => {
+    if (saved) pagesAfterSave++;
+    ids.push(...plain(page).map(c => c.id));
+    if (!write) write = Promise.all([
+      store.append([comment('live', 'v', now + 2)]),
+      store.append([{ ...comment('same4', 'u', now), message: 'resaved' }]), // not read yet
+      store.append([{ ...comment('same0', 'u', now), message: 'resaved too' }]) // already read
+    ]).then(() => { saved = true; });
+  }, { pageSize: 2, toSeq: start });
+  await write;
+  assert.equal(used, start);
+  assert.ok(pagesAfterSave > 0, 'the saves waited until the read ended');
+  // same4 was re-saved before its page: it now has a later seq and is not read here.
+  assert.deepEqual(ids, ['same0', 'same1', 'same2', 'same3', 'a', 'late']);
+  const since = await store.getSince(start);
+  assert.deepEqual(plain(since.comments).map(c => [c.id, c.message]), [['live', 'live'], ['same4', 'resaved'], ['same0', 'resaved too']]);
+  // Merging by key gives every stored comment once.
+  const merged = new Map();
+  for (const c of [...ids.map(id => ({ id })), ...plain(since.comments)]) merged.set(c.id, c);
+  assert.deepEqual([...merged.keys()].sort(), plain(await store.getAll()).map(c => c.id).sort());
+  // Without toSeq it reads everything saved so far; an empty store reads nothing.
+  const all = [];
+  await store.forEachSavedPage(page => { all.push(...plain(page).map(c => c.id)); }, { pageSize: 3 });
+  assert.equal(all.length, 8);
+  let calls = 0;
+  assert.equal(await origin().context().forEachSavedPage(() => { calls++; }), 0);
+  assert.equal(calls, 0);
+});

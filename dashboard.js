@@ -463,15 +463,20 @@ function compactComment(c){
 // and its compact copy at the same time, and shows how far it has got. A newer request
 // (適用, a restore) stops the read at the next page instead of waiting for the rest.
 class CommentReadSuperseded extends Error {}
-async function readCommentRange(range,index,version){
+const ALL_HISTORY_PAGE_SIZE=Number(globalThis.ABEMA_ALL_HISTORY_PAGE_SIZE)||5000;
+// Each page is read in its own transaction, so saves (live capture) are not held up
+// until the whole history is read (#49 review). Pages stop at `seq`, read before this
+// read began; what is saved after it, also a re-save of a comment already read, comes
+// through getSince(seq) like any new comment.
+async function readCommentRange(range,index,version,seq){
   if(isWholeHistoryRange(range)){
     const total=storeBounds.count;let read=0;
-    await ABEMACommentStore.forEachPage(page=>{
+    await ABEMACommentStore.forEachSavedPage(page=>{
       if(version!==commentsResetVersion)throw new CommentReadSuperseded();
       for(const c of page)index.set(ABEMACommentStore.keyOf(c),compactComment(c));
       read+=page.length;
       if(allHistoryMode)$('historyRangeStatus').textContent=`保存済みのすべてのコメントを読み込んでいます… ${read.toLocaleString('ja-JP')} / ${total.toLocaleString('ja-JP')}件`;
-    },{pageSize:20000});
+    },{pageSize:ALL_HISTORY_PAGE_SIZE,toSeq:seq});
     return;
   }
   for(const c of await ABEMACommentStore.getRange(range))index.set(ABEMACommentStore.keyOf(c),compactComment(c));
@@ -502,7 +507,7 @@ function refreshStoredComments(){
         if(whole){storedCommentIndex=new Map();storedComments=[];comments=[];setPeriodExportsReady(false);}
         internedStrings=new Map();
         const index=new Map();
-        try{for(const r of ranges)await readCommentRange(r,index,version);}
+        try{for(const r of ranges)await readCommentRange(r,index,version,seq);}
         catch(error){
           if(error instanceof CommentReadSuperseded||version!==commentsResetVersion)continue;
           // Nothing is held any more: show that, and say why, instead of the old view.
