@@ -16,6 +16,8 @@ const TRANSFER_KEYS=['comments','mutedUsers','learningAutoMutedUsers','analysisW
 const $=id=>document.getElementById(id);
 function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function commentTime(c){return Number(c.createdAtMs||c.observedAt||0);}
+// A comment without a time is not shown as 1970-01-01.
+function commentTimeLabel(c){const t=commentTime(c);return t>0?new Date(t).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'}):'時刻不明';}
 function analysisAnchor(){return fixedHistoryAnchor ?? (storeBounds.newest||Date.now());}
 // "保存分すべて" (#48): from the oldest saved comment to the newest one.
 function analysisSpanMs(){return allHistoryMode?Math.max(60000,(storeBounds.newest||0)-(storeBounds.oldest||storeBounds.newest||0)):windowMinutes*60000;}
@@ -438,7 +440,10 @@ function desiredCommentRanges(){
   const base=fixedHistoryAnchor ?? (storeBounds.newest||Date.now());
   return [{from:base-windowMinutes*60000,to:fixedHistoryAnchor===null?Infinity:base}];
 }
-function inCommentRanges(time,ranges){return time>0&&ranges.some(r=>time>=r.from&&time<=r.to);}
+// The whole history also holds comments without a time (a transfer file may carry
+// {id,userId,message} only): they are shown as 時刻不明 there, and left out of periods.
+function isWholeHistoryRange(r){return r.from===-Infinity&&r.to===Infinity;}
+function inCommentRanges(time,ranges){return ranges.some(r=>isWholeHistoryRange(r)||time>0&&time>=r.from&&time<=r.to);}
 function rangesCover(outer,inner){return inner.every(r=>outer.some(l=>r.from>=l.from&&r.to<=l.to));}
 function sameRanges(a,b){return a.length===b.length&&a.every((r,i)=>r.from===b[i].from&&r.to===b[i].to);}
 // Every record read from IndexedDB carries its own copy of each string. Page titles,
@@ -459,11 +464,11 @@ function compactComment(c){
 // (適用, a restore) stops the read at the next page instead of waiting for the rest.
 class CommentReadSuperseded extends Error {}
 async function readCommentRange(range,index,version){
-  if(range.from===-Infinity&&range.to===Infinity){
+  if(isWholeHistoryRange(range)){
     const total=storeBounds.count;let read=0;
     await ABEMACommentStore.forEachPage(page=>{
       if(version!==commentsResetVersion)throw new CommentReadSuperseded();
-      for(const c of page){const t=ABEMACommentStore.timeOf(c);if(t>0)index.set(ABEMACommentStore.keyOf(c),compactComment(c));}
+      for(const c of page)index.set(ABEMACommentStore.keyOf(c),compactComment(c));
       read+=page.length;
       if(allHistoryMode)$('historyRangeStatus').textContent=`保存済みのすべてのコメントを読み込んでいます… ${read.toLocaleString('ja-JP')} / ${total.toLocaleString('ja-JP')}件`;
     },{pageSize:20000});
@@ -490,18 +495,29 @@ function refreshStoredComments(){
         if(version!==commentsResetVersion)continue;
         storeBounds=found;storeBoundsAt=Date.now();storeBoundsStale=false;
         const ranges=desiredCommentRanges();
+        const whole=ranges.some(isWholeHistoryRange);
         // Release the previous copy before reading the whole history, so the two are
-        // not held together.
-        if(ranges.some(r=>r.from===-Infinity)){storedCommentIndex=new Map();storedComments=[];comments=[];}
+        // not held together. What is on screen is then no longer held: the period
+        // exports stay off until the newest request has been drawn (#49 review).
+        if(whole){storedCommentIndex=new Map();storedComments=[];comments=[];setPeriodExportsReady(false);}
         internedStrings=new Map();
         const index=new Map();
         try{for(const r of ranges)await readCommentRange(r,index,version);}
-        catch(error){if(error instanceof CommentReadSuperseded||version!==commentsResetVersion)continue;throw error;}
+        catch(error){
+          if(error instanceof CommentReadSuperseded||version!==commentsResetVersion)continue;
+          // Nothing is held any more: show that, and say why, instead of the old view.
+          if(whole){storedCommentIndex=new Map();storedComments=[];loadedRanges=[];render();
+            if(allHistoryMode)$('historyRangeStatus').textContent=`保存済みのコメントを読み込めませんでした: ${error.message||error}。「保存分すべて」または「適用」でもう一度読み込めます。`;}
+          throw error;
+        }
         if(version!==commentsResetVersion)continue;
         storedCommentIndex=index;
         storedCommentsSeq=seq;loadedRanges=ranges;
         loadedCommentsVersion=version;
         storedComments=sortedStoredComments();
+        // Every completed read of the whole history ends here, also a re-read after a
+        // restore, so the progress text never stays behind.
+        if(whole&&allHistoryMode)$('historyRangeStatus').textContent=ALL_HISTORY_STATUS;
         return;
       }
       const {comments:added,lastSeq}=await ABEMACommentStore.getSince(storedCommentsSeq);
@@ -559,7 +575,8 @@ function refreshStoredComments(){
   return next;
 }
 // A different anchor needs a different window: reload it, then redraw.
-async function reloadCommentRange(){commentsResetVersion++;await refreshStoredComments();applyFilter();}
+// A failed read has already drawn what is left and said why (refreshStoredComments).
+async function reloadCommentRange(){commentsResetVersion++;try{await refreshStoredComments();}catch(error){console.warn('[ABEMA] 保存コメントの読み込みに失敗しました:',error);return;}applyFilter();}
 // The window controls follow storage only when the saved value changes (here or in
 // another page), so a refresh never undoes what the user is typing.
 let lastStoredWindowMinutes=null;
@@ -569,9 +586,28 @@ async function load(renderForms=true){const previewVersion=learningInputVersion;
   // Settings saved in another page must not take away a selection here either (#41 review).
   redrawUnlessSelecting();}
 // With the whole history every held comment is shown, so the copy is used as is.
-function applyFilter(){if(allHistoryMode&&fixedHistoryAnchor===null){comments=storedComments;render();return;}const anchor=analysisAnchor(),span=windowMinutes*60000;comments=storedComments.filter(c=>{const t=commentTime(c);return t&&anchor-t>=0&&anchor-t<=span;});render();}
-function groups(){const m=new Map();for(const c of comments){const u=String(c.userId||'unknown');if(!m.has(u))m.set(u,[]);m.get(u).push(c);}return[...m].map(([userId,list])=>({userId,list,count:list.length})).sort((a,b)=>b.count-a.count);}
-function avgGap(list){if(list.length<2)return'-';const t=list.map(commentTime).sort((a,b)=>a-b);let s=0;for(let i=1;i<t.length;i++)s+=t[i]-t[i-1];const sec=s/(t.length-1)/1000;return sec<60?`${sec.toFixed(1)}秒`:`${(sec/60).toFixed(1)}分`;}
+function applyFilter(){if(allHistoryMode&&fixedHistoryAnchor===null)comments=storedComments;else{const anchor=analysisAnchor(),span=windowMinutes*60000;comments=storedComments.filter(c=>{const t=commentTime(c);return t&&anchor-t>=0&&anchor-t<=span;});}render();
+  // The latest request is on screen: the exports write what is shown again.
+  if(loadedCommentsVersion===commentsResetVersion)setPeriodExportsReady(true);}
+// "期間JSON"/"CSV" write the comments on screen. While the held copy is being replaced
+// (the whole history is read page by page), they are off, so they never write a
+// half-read or empty list that the screen does not show (#49 review).
+let periodExportsReady=true;
+function setPeriodExportsReady(ready){periodExportsReady=ready;$('exportJson').disabled=$('exportCsv').disabled=!ready;}
+// Comments per user. With the whole history on screen, new comments are appended to
+// the same list, so only they are added to the groups already counted (#49 review).
+let groupCache={comments:null,length:0,last:undefined,byUser:new Map()};
+function userGroups(){
+  const c=groupCache;
+  const appended=comments===c.comments&&comments.length>=c.length&&(c.length===0||comments[c.length-1]===c.last);
+  if(!appended)groupCache={comments,length:0,last:undefined,byUser:new Map()};
+  const g=groupCache;
+  for(let i=g.length;i<comments.length;i++){const x=comments[i],u=String(x.userId||'unknown');let group=g.byUser.get(u);if(!group)g.byUser.set(u,group={userId:u,list:[]});group.list.push(x);}
+  g.length=comments.length;g.last=comments[comments.length-1];
+  return g.byUser;
+}
+function groups(){return [...userGroups().values()].map(g=>({userId:g.userId,list:g.list,count:g.list.length})).sort((a,b)=>b.count-a.count);}
+function avgGap(list){const t=list.map(commentTime).filter(t=>t>0).sort((a,b)=>a-b);if(t.length<2)return'-';let s=0;for(let i=1;i<t.length;i++)s+=t[i]-t[i-1];const sec=s/(t.length-1)/1000;return sec<60?`${sec.toFixed(1)}秒`:`${(sec/60).toFixed(1)}分`;}
 function render(){ABEMAExplorer.refresh(comments,mutedUsers,autoTagSettings,userTags);const gs=groups();$('total').textContent=comments.length;$('unique').textContent=gs.length;$('muted').textContent=mutedUsers.length;const top=gs.slice(0,10).reduce((s,g)=>s+g.count,0);$('topShare').textContent=comments.length?`${(top/comments.length*100).toFixed(1)}%`:'0%';$('timelineTitle').textContent=`${fixedHistoryAnchor===null?'最新コメント基準':new Date(fixedHistoryAnchor).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})+'基準'}・${analysisSpanLabel()}のコメント数推移`;renderAvailableSpan();renderTimeline();renderTagFilter();renderUsers(gs);if(selected)renderDetail(selected);}
 function renderAvailableSpan(){const {count,oldest,newest}=storeBounds;if(!count||!oldest){$('availableSpan').textContent='保存データなし';return;}const mins=Math.max(1,Math.round((newest-oldest)/60000));$('availableSpan').textContent=`保存中: ${formatDuration(mins)} / ${count}件 / ${new Date(oldest).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})} ～ ${new Date(newest).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})}`;}
 function renderUsers(gs){const q=$('userSearch').value.toLowerCase();const visible=tagFilteredGroups(gs).filter(g=>!q||g.userId.toLowerCase().includes(q)||ABEMAUserTags.get(userTags,g.userId).some(tag=>tag.toLowerCase().includes(q))||g.list.some(c=>String(c.message||'').toLowerCase().includes(q)));$('userListStatus').textContent=`${visible.length}ユーザー中 ${Math.min(userLimit,visible.length)}人表示 / 件数・割合は分析時間内のコメントが対象です。`;$('moreUsers').hidden=visible.length<=userLimit;$('usersBody').innerHTML=visible.slice(0,userLimit).map(g=>`<tr data-user="${escapeHtml(g.userId)}"><td>${escapeHtml(g.userId)}${tagBadges(g.userId)}</td><td>${g.count}</td><td>${comments.length?(g.count/comments.length*100).toFixed(1):0}%</td><td>${avgGap(g.list)}</td><td><button class="mute" data-mute="${escapeHtml(g.userId)}">${mutedUsers.includes(g.userId)?'解除':'ミュート'}</button></td></tr>`).join('');document.querySelectorAll('tr[data-user]').forEach(tr=>tr.onclick=e=>{if(e.target.dataset.mute)return;selectUser(tr.dataset.user);});document.querySelectorAll('[data-mute]').forEach(b=>b.onclick=async e=>{e.stopPropagation();await toggleMute(b.dataset.mute);});}
@@ -589,7 +625,8 @@ async function toggleMute(uid) {
 }
 function renderDetail(uid) {
   syncTagEditor(uid);
-  const all=comments.filter(c=>String(c.userId)===uid).sort((a,b)=>commentTime(a)-commentTime(b));
+  // The list on screen is in time order, so the user's group is too.
+  const all=userGroups().get(uid)?.list||[];
   const list=all.slice(-detailLimit);
   $('moreDetailComments').hidden=all.length<=detailLimit;
   const selectedKeys=new Set(learningSelectedSamples.samples.map(c=>c.key));
@@ -598,7 +635,7 @@ function renderDetail(uid) {
   $('detailMeta').innerHTML=`${all.length}件（最新${list.length}件を表示） / 平均間隔 ${avgGap(all)} <button class="mute" id="detailMute">${mutedUsers.includes(uid)?'ミュート解除':'この投稿者をミュート'}</button>`;
   container.innerHTML=list.length?list.map((c,i)=>{
     const chosen=selectedKeys.has(ABEMACommentLearning.selectedCommentKey(c));
-    return `<div class="comment"><span class="time">${escapeHtml(new Date(commentTime(c)).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'}))}</span>
+    return `<div class="comment"><span class="time">${escapeHtml(commentTimeLabel(c))}</span>
       <span id="comment-message-${i}" class="msg">${escapeHtml(c.message)}</span>
       <div class="comment-learning"><button type="button" class="learning-comment-button ${chosen?'chosen':''}" data-learncomment="${i}"
         aria-describedby="comment-message-${i}" ${learningSampleBusy || (!chosen && selectedKeys.size >= ABEMACommentLearning.limits(entitlement).selectedSamples)?'disabled':''}>${chosen?'学習指定を解除':'このコメントを学習'}</button>
@@ -613,7 +650,20 @@ function renderDetail(uid) {
   $('detailMute').onclick=()=>toggleMute(uid);
 }
 function timelineLabel(minutes){if(minutes>=2*1440)return`${(minutes/1440).toFixed(minutes%1440?1:0)}d`;if(minutes>=60)return`${(minutes/60).toFixed(minutes%60?1:0)}h`;return`${minutes}m`;}
-function renderTimeline(){const cv=$('timeline'),ctx=cv.getContext('2d');const w=cv.width,h=cv.height;ctx.clearRect(0,0,w,h);const binCount=12,bins=Array(binCount).fill(0),anchor=analysisAnchor(),span=analysisSpanMs(),spanMinutes=span/60000,binMs=span/binCount;for(const c of comments){const age=anchor-commentTime(c);const idx=binCount-1-Math.min(binCount-1,Math.floor(age/binMs));if(idx>=0&&idx<binCount)bins[idx]++;}const max=Math.max(1,...bins);ctx.fillStyle='#ccc';ctx.font='12px system-ui';for(let i=0;i<binCount;i++){const x=40+i*((w-60)/(binCount-1)),barH=(bins[i]/max)*(h-55);ctx.fillRect(x-12,h-28-barH,24,barH);ctx.fillText(String(bins[i]),x-7,h-34-barH);ctx.fillStyle='#777';const remaining=Math.round(spanMinutes-(i*(spanMinutes/(binCount-1))));ctx.fillText(timelineLabel(remaining),x-14,h-8);ctx.fillStyle='#ccc';}}
+// The comments on screen are in time order (comments without a time first), so each
+// bar is counted with binary searches instead of a pass over every comment (#49 review).
+// countAtMost: how many have a time of at most `time` (no time counts as 0).
+function countAtMost(list,time){let lo=0,hi=list.length;while(lo<hi){const mid=(lo+hi)>>>1;if((commentTime(list[mid])||0)<=time)lo=mid+1;else hi=mid;}return lo;}
+// Bar i (of n) holds the ages (anchor - time) in [(n-1-i)*binMs, (n-i)*binMs); the
+// first bar also everything older. Comments after the anchor are not counted.
+function timelineBins(list,anchor,binMs,binCount){
+  const bins=Array(binCount).fill(0),untimed=countAtMost(list,0);
+  let upper=countAtMost(list,anchor);
+  for(let i=binCount-1;i>=1;i--){const lower=Math.max(untimed,countAtMost(list,anchor-(binCount-i)*binMs));bins[i]=Math.max(0,upper-lower);upper=Math.min(upper,lower);}
+  bins[0]=Math.max(0,upper-untimed);
+  return {bins,untimed};
+}
+function renderTimeline(){const cv=$('timeline'),ctx=cv.getContext('2d');const w=cv.width,h=cv.height;ctx.clearRect(0,0,w,h);const binCount=12,anchor=analysisAnchor(),span=analysisSpanMs(),spanMinutes=span/60000,binMs=span/binCount;const {bins,untimed}=timelineBins(comments,anchor,binMs,binCount);const max=Math.max(1,...bins);ctx.fillStyle='#ccc';ctx.font='12px system-ui';for(let i=0;i<binCount;i++){const x=40+i*((w-60)/(binCount-1)),barH=(bins[i]/max)*(h-55);ctx.fillRect(x-12,h-28-barH,24,barH);ctx.fillText(String(bins[i]),x-7,h-34-barH);ctx.fillStyle='#777';const remaining=Math.round(spanMinutes-(i*(spanMinutes/(binCount-1))));ctx.fillText(timelineLabel(remaining),x-14,h-8);ctx.fillStyle='#ccc';}if(untimed)$('timelineTitle').textContent+=`（時刻不明の${untimed.toLocaleString('ja-JP')}件は推移に含めていません）`;}
 function renderHistoryStatus(p){const el=$('historyStatus');if(!p){el.textContent='過去コメントを取得する場合は、ABEMAでコメント欄を表示した状態で「過去コメントを読み込む」を押してください。';$('cancelHistory').style.display='none';return;}const running=p.status==='running'||p.status==='starting';$('cancelHistory').style.display=running?'inline-block':'none';const oldest=p.oldestAt?` / 最古 ${new Date(p.oldestAt).toLocaleString('ja-JP',{timeZone:'Asia/Tokyo'})}`:'';el.textContent=`${p.message||p.status}${oldest}`;}
 function renderCommentPanelOpenStatus(p){const el=$('commentPanelOpenStatus'),btn=$('openCommentPanelTest');if(!p){el.textContent='未テスト';btn.disabled=false;return;}const recent=Date.now()-Number(p.updatedAt||0)<15000;const busy=recent&&(p.status==='starting'||p.status==='clicking');btn.disabled=busy;const prefix=p.status==='success'?'成功: ':p.status==='error'?'失敗: ':'';el.textContent=prefix+(p.message||p.status||'');}
 // content is a string or an array of string parts; a Blob joins parts without first
@@ -659,14 +709,16 @@ $('applyWindow').onclick=async()=>{const raw=$('historyAnchor').value;const anch
 // Reading the whole history takes seconds once it holds hundreds of thousands of
 // comments, so it is not saved: the next opening shows the last applied period, and
 // the stored period is left as it was.
+// The fields are emptied only on entering the mode: what the user types while the
+// history is being read stays for the next 適用 (#49 review).
+const ALL_HISTORY_STATUS='保存済みのすべてのコメント（最も古いコメントから最新まで）を表示しています。時刻のないコメントは「時刻不明」と表示します。期間を入力して「適用」を押すと期間指定に戻ります。';
 function setAllHistoryMode(on){
   allHistoryMode=!!on;
   $('windowValue').placeholder=allHistoryMode?'すべて':'';
   $('showAllHistory').setAttribute('aria-pressed',String(allHistoryMode));
-  if(allHistoryMode){$('windowValue').value='';$('historyAnchor').value='';
-    $('historyRangeStatus').textContent='保存済みのすべてのコメント（最も古いコメントから最新まで）を表示しています。期間を入力して「適用」を押すと期間指定に戻ります。';}
+  if(allHistoryMode){$('windowValue').value='';$('historyAnchor').value='';}
 }
-$('showAllHistory').onclick=async()=>{fixedHistoryAnchor=null;setAllHistoryMode(true);$('historyRangeStatus').textContent='保存済みのすべてのコメントを読み込んでいます…';await reloadCommentRange();if(allHistoryMode)setAllHistoryMode(true);};
+$('showAllHistory').onclick=async()=>{fixedHistoryAnchor=null;setAllHistoryMode(true);$('historyRangeStatus').textContent='保存済みのすべてのコメントを読み込んでいます…';await reloadCommentRange();};
 $('loadHistory').onclick=async()=>{const id=Date.now();const tab=await findAbemaTab();if(!tab?.id){const p={status:'error',requestId:id,message:'ABEMAタブが見つかりません。ABEMAを開いてコメント欄を表示してください。',updatedAt:id};await chrome.storage.local.set({historyLoadProgress:p});renderHistoryStatus(p);return;}historyTargetTabId=tab.id;const p={status:'starting',requestId:id,message:`ABEMAタブを検出しました。取得開始: ${tab.title||'ABEMA'}`,updatedAt:id};await chrome.storage.local.set({historyLoadProgress:p});renderHistoryStatus(p);try{await chrome.tabs.sendMessage(tab.id,{source:'abema-comment-analyzer',type:'LOAD_HISTORY_REQUEST',requestId:id});}catch(e){const err={status:'error',requestId:id,message:'ABEMAタブへ接続できません。ABEMAタブを再読み込みしてから再試行してください。',updatedAt:Date.now()};await chrome.storage.local.set({historyLoadProgress:err});renderHistoryStatus(err);}};
 $('cancelHistory').onclick=async()=>{if(!historyTargetTabId){const tab=await findAbemaTab();historyTargetTabId=tab?.id||null;}if(historyTargetTabId)try{await chrome.tabs.sendMessage(historyTargetTabId,{source:'abema-comment-analyzer',type:'CANCEL_HISTORY_REQUEST',requestId:Date.now()});}catch(_){};};
 let commentRefreshTimer=null,commentRefreshRunning=false,commentRefreshPending=false,commentRefreshCost=0;
@@ -701,9 +753,10 @@ function textSelectedInPage(){const sel=document.getSelection();return !!(sel&&s
 function redrawUnlessSelecting(){if(textSelectedInPage()){redrawHeld=true;return;}redrawHeld=false;applyFilter();}
 function releaseHeldDraws(){if(textSelectedInPage())return;if(redrawHeld)redrawUnlessSelecting();if(learningDrawHeld)paintLearningCandidates({...DEFAULT_MODERATION,...(lastLearningSettings||{})});}
 document.addEventListener('selectionchange',releaseHeldDraws);
-$('refresh').onclick=()=>{document.getSelection()?.removeAllRanges();load();};$('userSearch').oninput=()=>{userLimit=200;renderUsers(groups());};$('exportJson').onclick=()=>download('abema-comments.json',jsonArrayParts(comments,c=>({...c,userTags:[...ABEMAUserTags.get(userTags,String(c.userId))]})),'application/json');$('exportCsv').onclick=()=>{
+$('refresh').onclick=()=>{document.getSelection()?.removeAllRanges();load();};$('userSearch').oninput=()=>{userLimit=200;renderUsers(groups());};$('exportJson').onclick=()=>periodExportsReady&&download('abema-comments.json',jsonArrayParts(comments,c=>({...c,userTags:[...ABEMAUserTags.get(userTags,String(c.userId))]})),'application/json');$('exportCsv').onclick=()=>{
+  if(!periodExportsReady)return;
   const values=comments.map(c=>[
-    new Date(commentTime(c)).toISOString(),c.userId,c.message,c.pageTitle,
+    commentTime(c)>0?new Date(commentTime(c)).toISOString():'',c.userId,c.message,c.pageTitle,
     JSON.stringify(ABEMAUserTags.get(userTags,String(c.userId)))
   ]);
   download('abema-comments.csv',ABEMACsvExport.parts(values),'text/csv;charset=utf-8');

@@ -18,7 +18,7 @@
   </div>
   <div class="actions"><button id="clearCommentSearch" type="button">条件をクリア</button><button id="exportCommentResults" type="button">検索結果JSON</button></div>
   <details class="auto-tag-settings"><summary>ユーザータグの自動付与</summary>
-    <p class="muted-text">直近30日（最新10万件まで）の保存コメントから「絵文字のみ」「URLあり」「同文反復（同じ本文を3件以上）」「高頻度投稿（自動ミュート設定の件数・秒数）」を投稿者のタグに追加します。手動タグと合わせて12個まで。タグでの検索・絞り込み・編集に使えます。タグ付けだけではミュートしません。それより古いコメントには、新着として保存されたときの判定でタグが付いています。</p>
+    <p class="muted-text">直近30日（最新10万件まで）の保存コメントから「絵文字のみ」「URLあり」「同文反復（同じ本文を3件以上）」「高頻度投稿（自動ミュート設定の件数・秒数）」を投稿者のタグに追加します。手動タグと合わせて12個まで。タグでの検索・絞り込み・編集に使えます。タグ付けだけではミュートしません。対象外の古いコメントは再判定しません。すでに投稿者に付いたタグは残ります。</p>
     <p class="muted-text">タグはコメント履歴を削除した後や自動付与をOFFにした後も残ります。ユーザータグから外して保存した名前は、その人には自動で付け直しません。再び付ける場合は手動で追加してください。</p>
     <label><input id="autoTagsEnabled" type="checkbox" checked>ユーザータグを自動で付ける</label>
     <label for="autoTagRules">追加ルール（1行1タグ、キーワードのいずれかに一致）</label>
