@@ -63,6 +63,7 @@ async function dashboard(store, options = {}) {
   w.HTMLElement.prototype.scrollIntoView = () => {};
   w.confirm = () => true;
   if (options.boundsRefreshMs) w.ABEMA_STORE_BOUNDS_REFRESH_MS = options.boundsRefreshMs;
+  if (options.historyPageSize) w.ABEMA_ALL_HISTORY_PAGE_SIZE = options.historyPageSize;
   store.env.install(w);
   for (const file of ['user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'comment-tools.js', 'auto-user-tags.js', 'tag-merge.js', 'learning-preview.js', 'dashboard-explorer.js', 'csv-export.js', 'dashboard.js']) w.eval(fs.readFileSync(path.join(root, file), 'utf8'));
   await w.ABEMADashboardReady;
@@ -689,7 +690,9 @@ test('browse earlier days and a fixed JST time without incoming comments moving 
     assert.equal(page.el('total').textContent,'1');
     await page.el('showAllHistory').onclick();
     assert.equal(page.el('total').textContent,'2');
-    assert.equal(page.el('windowUnit').value,'1440');
+    // Everything is on screen: the period field shows "すべて" instead of a length.
+    assert.equal(page.el('windowValue').value,'');
+    assert.equal(page.el('windowValue').placeholder,'すべて');
     page.el('historyAnchor').value='2026-09-21T01:00';
     page.el('windowValue').value='1';page.el('windowUnit').value='60';
     await page.el('applyWindow').onclick();
@@ -1078,7 +1081,8 @@ test('the dashboard reads only the period it shows and reloads when the anchor o
     const getRange = w.ABEMACommentStore.getRange, getAll = w.ABEMACommentStore.getAll;
     w.ABEMACommentStore.getRange = async (...args) => { const out = await getRange(...args); read.push(...out.map(c => c.id)); return out; };
     w.ABEMACommentStore.getAll = () => { throw new Error('the dashboard must not read the whole history'); };
-    await el('showAllHistory').onclick(); await settle();
+    el('windowValue').value = '30'; el('windowUnit').value = '1440';
+    await el('applyWindow').onclick(); await settle();
     assert.deepEqual(read, ['recent'], 'history older than the windows is not read');
     // The summary still describes the whole stored history.
     assert.match(el('availableSpan').textContent, /\/ 2件 \//);
@@ -1151,7 +1155,8 @@ test('a one-hour view reads one hour; widening the window reads more', async () 
     await store.local.set({ comments }); await settle(); await settle();
     assert.deepEqual(read, ['recent']);
     read = [];
-    await el('showAllHistory').onclick(); await settle();
+    el('windowValue').value = '1'; el('windowUnit').value = '1440';
+    await el('applyWindow').onclick(); await settle();
     assert.deepEqual(read.sort(), ['hours-ago', 'recent']);
     assert.equal(el('total').textContent, '2');
   } finally { page.close(); }
@@ -1587,5 +1592,523 @@ test('a transfer file that fits the limit to the byte leaves no comment out', as
       else assert.match(exact.status, new RegExp(`古いコメント ${k}件は含めていません`));
       assert.match(over.status, new RegExp(`古いコメント ${k + 1}件は含めていません`));
     }
+  } finally { page.close(); }
+});
+
+// #48: "保存分すべて" shows the whole saved history, not only the 30 days before the
+// newest comment, now that comments are never deleted automatically.
+test('"保存分すべて" shows comments older than 30 days, page by page, and returns to a period on 適用', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: [
+    { id: 'ancient', userId: 'user-old', message: '90日前のコメント', createdAtMs: now - 90 * day },
+    { id: 'month', userId: 'user-a', message: '40日前', createdAtMs: now - 40 * day },
+    { id: 'recent', userId: 'user-b', message: '最近', createdAtMs: now - 1000 }
+  ] }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    assert.equal(el('total').textContent, '1');
+    const getAll = w.ABEMACommentStore.getAll;
+    w.ABEMACommentStore.getAll = () => { throw new Error('the dashboard must read the history in pages'); };
+    await el('showAllHistory').onclick(); await settle();
+    assert.equal(el('total').textContent, '3');
+    assert.match(el('usersBody').textContent, /user-old/);
+    assert.match(el('timelineTitle').textContent, /保存分すべて（約90日）/);
+    assert.equal(el('showAllHistory').getAttribute('aria-pressed'), 'true');
+    assert.match(el('historyRangeStatus').textContent, /すべてのコメント/);
+    // The stored period is left as it was.
+    assert.equal(store.state.analysisWindowMinutes, 60);
+    // Comment search covers the whole history too.
+    el('commentQuery').value = '90日前'; el('commentQuery').oninput();
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert.match(el('commentStatus').textContent, /1件一致 \/ 分析範囲内 3件/);
+    // The period export holds every comment, oldest first.
+    let exported; w.download = (_name, text) => { exported = JSON.parse([].concat(text).join('')); };
+    el('exportJson').onclick();
+    assert.deepEqual(exported.map(c => c.id), ['ancient', 'month', 'recent']);
+    // Reading everything takes seconds with a large history, so a new page opens with
+    // the stored period again.
+    w.ABEMACommentStore.getAll = getAll;
+    const reopened = await dashboard(store);
+    try {
+      assert.equal(reopened.el('total').textContent, '1');
+      assert.equal(reopened.el('windowValue').value, '1');
+    } finally { reopened.close(); }
+    // 適用 with the field left empty goes back to the last period (60 minutes).
+    await el('applyWindow').onclick(); await settle();
+    assert.equal(el('total').textContent, '1');
+    assert.equal(el('windowValue').value, '1'); assert.equal(el('windowUnit').value, '60');
+    assert.equal(el('showAllHistory').getAttribute('aria-pressed'), 'false');
+    assert.equal(el('historyRangeStatus').textContent, '');
+    assert.equal(store.state.analysisWindowMinutes, 60);
+  } finally { page.close(); }
+});
+
+test('applying a period while the whole history is being read stops that read', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: Array.from({ length: 50 }, (_, i) => (
+    { id: `c${i}`, userId: `user-${i}`, message: `${i}`, createdAtMs: now - (49 - i) * day })) }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    const forEachPage = w.ABEMACommentStore.forEachSavedPage;
+    let pages = 0;
+    // Read one comment per page so the read can be overtaken.
+    w.ABEMACommentStore.forEachSavedPage = (callback, options) => forEachPage(list => { pages++; callback(list); }, { ...options, pageSize: 1 });
+    const all = el('showAllHistory').onclick();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    el('windowValue').value = '2'; el('windowUnit').value = '1440';
+    await Promise.all([all, el('applyWindow').onclick()]); await settle();
+    assert.ok(pages < 50, `the whole history was read (${pages} pages)`);
+    assert.equal(el('total').textContent, '3');
+    assert.equal(el('windowValue').value, '2');
+    assert.equal(el('historyRangeStatus').textContent, '');
+  } finally { page.close(); }
+});
+
+test('with the whole history on screen, new comments are read alone and appended without reading everything again', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, comments: [
+    { id: 'ancient', userId: 'user-old', message: '60日前', createdAtMs: now - 60 * day },
+    { id: 'recent', userId: 'user-b', message: '最近', createdAtMs: now - 5000 }
+  ] }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    await el('showAllHistory').onclick(); await settle();
+    assert.equal(el('total').textContent, '2');
+    let fullReads = 0, since = 0;
+    for (const name of ['getAll', 'getRange', 'forEachPage', 'forEachSavedPage']) {
+      const original = w.ABEMACommentStore[name];
+      w.ABEMACommentStore[name] = (...args) => { fullReads++; return original(...args); };
+    }
+    const getSince = w.ABEMACommentStore.getSince;
+    w.ABEMACommentStore.getSince = (...args) => { since++; return getSince(...args); };
+    await w.ABEMACommentStore.append([{ id: 'live', userId: 'user-c', message: '新着', createdAtMs: now }]);
+    await new Promise(resolve => setTimeout(resolve, 2500)); await settle();
+    assert.equal(el('total').textContent, '3');
+    // A comment saved late with an earlier time still lands in time order.
+    await w.ABEMACommentStore.append([{ id: 'late', userId: 'user-d', message: '遅延', createdAtMs: now - 30 * day - 1 }]);
+    await new Promise(resolve => setTimeout(resolve, 2500)); await settle();
+    assert.equal(el('total').textContent, '4');
+    assert.equal(fullReads, 0, 'automatic refreshes do not read the whole history again');
+    assert.ok(since >= 2);
+    let exported; w.download = (_name, text) => { exported = JSON.parse([].concat(text).join('')); };
+    el('exportJson').onclick();
+    assert.deepEqual(exported.map(c => c.id), ['ancient', 'late', 'recent', 'live']);
+  } finally { page.close(); }
+});
+
+// #49 review 3: the whole history used to be read in one readonly transaction, so every
+// save waited until the read ended (live capture lost comments when stopped meanwhile).
+// The dashboard reads pages of 2 here (historyPageSize). The hook only watches: any
+// getAll asking for 2 or more than 1000 records (the page size before this fix) is a page
+// of the whole-history read, and `onPage` runs after it with the ids read so far.
+function hookHistoryPages(onPage) {
+  const { IDBIndex } = require('fake-indexeddb');
+  const getAll = IDBIndex.prototype.getAll;
+  const seen = [];
+  let pages = 0;
+  IDBIndex.prototype.getAll = function (range, count) {
+    const request = getAll.call(this, range, count);
+    if (count === 2 || count > 1000) request.addEventListener('success', () => { seen.push(...request.result.map(r => r.id)); onPage(++pages, seen); });
+    return request;
+  };
+  return () => { IDBIndex.prototype.getAll = getAll; };
+}
+async function waitFor(check, message, ms = 8000) {
+  const end = Date.now() + ms;
+  while (!(await check())) {
+    if (Date.now() > end) assert.fail(message);
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+}
+const byTimeAndId = list => list.map(c => ({ id: c.id, message: c.message, createdAtMs: c.createdAtMs }))
+  .sort((a, b) => (a.createdAtMs || 0) - (b.createdAtMs || 0) || String(a.id).localeCompare(String(b.id)));
+
+test('a save made while the whole history is read completes between its pages', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: Array.from({ length: 20 }, (_, i) => (
+    { id: `c${i}`, userId: `user-${i}`, message: `${i}`, createdAtMs: now - (60 - i) * day })) }));
+  const page = await dashboard(store, { historyPageSize: 2 });
+  let saved = null, pagesAfterSave = 0, pagesTotal = 0;
+  const restore = hookHistoryPages(pages => {
+    pagesTotal = pages;
+    if (saved === true) pagesAfterSave++;
+    if (pages === 1) { saved = false; page.w.ABEMACommentStore.append([{ id: 'live', userId: 'user-live', message: '受信', createdAtMs: now }]).then(() => { saved = true; }); }
+  });
+  try {
+    const { el } = page;
+    await el('showAllHistory').onclick(); await settle();
+    assert.ok(pagesAfterSave > 0, `the save waited until the whole history was read (${pagesTotal} pages)`);
+    assert.ok(pagesTotal >= 5, `the read was not paged (${pagesTotal})`);
+    await waitFor(() => el('total').textContent === '21', `the saved comment is not shown (${el('total').textContent})`);
+  } finally { restore(); page.close(); }
+});
+
+test('the whole history read in pages has no duplicates or gaps with saves, re-saves, equal times and late comments', async () => {
+  const day = 86400000, now = Date.now(), same = now - 10 * day;
+  // Seven comments share one time, so pages of 2 split the run; "late" and "late-old"
+  // were saved after newer comments (late arrivals).
+  const initial = [
+    ...Array.from({ length: 6 }, (_, i) => ({ id: `c${i}`, userId: `user-${i}`, message: `${i}`, createdAtMs: now - (50 - i) * day })),
+    ...Array.from({ length: 7 }, (_, i) => ({ id: `same${i}`, userId: 'user-same', message: `同時刻${i}`, createdAtMs: same })),
+    { id: 'late', userId: 'user-late', message: '遅着', createdAtMs: now - 55 * day },
+    { id: 'recent', userId: 'user-r', message: '最近', createdAtMs: now - 1000 },
+    { id: 'late-old', userId: 'user-late', message: '遅着2', createdAtMs: same }
+  ];
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: initial }));
+  const page = await dashboard(store, { historyPageSize: 2 });
+  let writes = null;
+  const restore = hookHistoryPages((pages, seen) => {
+    if (pages !== 2) return;
+    // One re-saved comment was already read, one was not.
+    const read = seen[0], unread = initial.map(c => c.id).find(id => !seen.includes(id));
+    const api = page.w.ABEMACommentStore;
+    writes = Promise.all([
+      api.append([{ id: 'live', userId: 'user-live', message: '新着', createdAtMs: now }]),
+      api.append([{ id: 'late-live', userId: 'user-live', message: '読み込み中の遅着', createdAtMs: same }]),
+      api.append([{ ...initial.find(c => c.id === read), message: '更新済み(読んだ後)' }]),
+      api.append([{ ...initial.find(c => c.id === unread), message: '更新済み(読む前)', createdAtMs: now - 70 * day }])
+    ]);
+  });
+  try {
+    const { w, el } = page;
+    let exported;
+    w.download = (_name, text) => { exported = JSON.parse([].concat(text).join('')); };
+    await el('showAllHistory').onclick();
+    assert.ok(writes, 'no write was made during the read'); await writes; await settle();
+    const expected = byTimeAndId(await store.env.comments());
+    assert.equal(expected.length, 18);
+    await waitFor(() => el('total').textContent === '18', `shown ${el('total').textContent}, stored 18`);
+    el('exportJson').onclick();
+    assert.equal(new Set(exported.map(c => c.id)).size, exported.length, 'a comment is shown twice');
+    assert.deepEqual(byTimeAndId(exported), expected);
+    assert.deepEqual(exported.map(c => c.createdAtMs), [...exported.map(c => c.createdAtMs)].sort((a, b) => a - b));
+  } finally { restore(); page.close(); }
+});
+
+// #49 re-review 2: comments re-saved during the read (no new IDs) must be in the first
+// draw and its exports, not only after the next automatic refresh. The saves here notify
+// nothing, so no automatic refresh can fill the gap.
+test('the first draw of the whole history already holds comments re-saved during the read', async () => {
+  const day = 86400000, now = Date.now();
+  const initial = Array.from({ length: 11 }, (_, i) => ({ id: `c${i}`, userId: `user-${i}`, message: `元${i}`, createdAtMs: now - (40 - i) * day }));
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: initial }));
+  const page = await dashboard(store, { historyPageSize: 2 });
+  let writes = null, pending = null;
+  const restore = hookHistoryPages((pages, seen) => {
+    if (pages !== 1) return;
+    const read = seen[1], unread = initial.map(c => c.id).find(id => !seen.includes(id) && id !== 'c10');
+    pending = [read, unread];
+    writes = Promise.all([
+      store.env.testStore.append([{ ...initial.find(c => c.id === read), message: '更新(読んだ後)' }]),
+      store.env.testStore.append([{ ...initial.find(c => c.id === unread), message: '更新(読む前)', createdAtMs: now - 50 * day }])
+    ]);
+  });
+  try {
+    const { w, el } = page;
+    let exported = null;
+    w.download = (_name, text) => { exported = JSON.parse([].concat(text).join('')); };
+    await el('showAllHistory').onclick();
+    assert.ok(writes, 'no write was made during the read'); await writes;
+    assert.equal(el('exportJson').disabled, false);
+    el('exportJson').onclick();
+    const stored = await store.env.comments();
+    assert.equal(stored.length, 11);
+    assert.equal(el('total').textContent, '11');
+    assert.equal(new Set(exported.map(c => c.id)).size, exported.length, 'a comment is shown twice');
+    assert.deepEqual(byTimeAndId(exported), byTimeAndId(stored));
+    for (const id of pending) assert.match(exported.find(c => c.id === id).message, /^更新/);
+  } finally { restore(); page.close(); }
+});
+
+test('if reading what was saved during the whole-history read fails, the exports stay off and the page says so', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: Array.from({ length: 6 }, (_, i) => (
+    { id: `c${i}`, userId: `user-${i}`, message: `${i}`, createdAtMs: now - (20 - i) * day })) }));
+  const page = await dashboard(store, { historyPageSize: 2 });
+  try {
+    const { w, el } = page;
+    let downloads = 0;
+    w.download = () => { downloads++; };
+    const getSince = w.ABEMACommentStore.getSince;
+    w.ABEMACommentStore.getSince = async () => { throw new Error('差分の読み取りエラー'); };
+    await el('showAllHistory').onclick();
+    w.ABEMACommentStore.getSince = getSince;
+    assert.equal(el('exportJson').disabled, true);
+    el('exportJson').onclick();
+    assert.equal(downloads, 0);
+    assert.match(el('historyRangeStatus').textContent, /読み込めませんでした: 差分の読み取りエラー/);
+    await el('showAllHistory').onclick(); await settle();
+    assert.equal(el('total').textContent, '6');
+    assert.equal(el('exportJson').disabled, false);
+  } finally { page.close(); }
+});
+
+test('a restore while the whole history is read in pages shows only the restored comments', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: Array.from({ length: 12 }, (_, i) => (
+    { id: `old${i}`, userId: `user-${i}`, message: `${i}`, createdAtMs: now - (40 - i) * day })) }));
+  const page = await dashboard(store, { historyPageSize: 2 });
+  const restored = Array.from({ length: 5 }, (_, i) => ({ id: `new${i}`, userId: `user-n${i}`, message: `復元${i}`, createdAtMs: now - (30 - i) * day }));
+  let reset = null;
+  const restore = hookHistoryPages(pages => { if (pages === 2 && !reset) reset = store.local.set({ comments: restored }); });
+  try {
+    const { w, el } = page;
+    let exported;
+    w.download = (_name, text) => { exported = JSON.parse([].concat(text).join('')); };
+    await el('showAllHistory').onclick();
+    assert.ok(reset, 'no restore was made during the read'); await reset; await settle();
+    await waitFor(() => el('total').textContent === '5' && !el('exportJson').disabled, `shown ${el('total').textContent} after the restore`);
+    el('exportJson').onclick();
+    assert.deepEqual(byTimeAndId(exported), byTimeAndId(restored));
+  } finally { restore(); page.close(); }
+});
+
+// #49 review 1: while the whole history is being read, the period exports must not write
+// a list the screen does not show (they used to write [] mid-read).
+test('the period JSON and CSV are off while the whole history is read, and follow the screen afterwards', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: Array.from({ length: 6 }, (_, i) => (
+    { id: `c${i}`, userId: `user-${i}`, message: `${i}`, createdAtMs: now - (5 - i) * day })) }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    assert.equal(el('total').textContent, '1');
+    let downloads = 0, exported;
+    w.download = (_name, content) => { downloads++; exported = [].concat(content).join(''); };
+    // Hold the read after its first page.
+    const forEachPage = w.ABEMACommentStore.forEachSavedPage;
+    let release, firstPage;
+    const held = new Promise(resolve => { release = resolve; });
+    const reached = new Promise(resolve => { firstPage = resolve; });
+    w.ABEMACommentStore.forEachSavedPage = async (callback, options) => {
+      const pages = [];
+      await forEachPage(list => pages.push(list), { ...options, pageSize: 2 });
+      callback(pages[0]); firstPage(); await held;
+      for (const list of pages.slice(1)) callback(list);
+    };
+    const all = el('showAllHistory').onclick();
+    await reached;
+    assert.equal(el('exportJson').disabled, true);
+    assert.equal(el('exportCsv').disabled, true);
+    el('exportJson').onclick(); el('exportCsv').onclick();
+    assert.equal(downloads, 0, 'nothing is written mid-read');
+    release(); await all; await settle();
+    assert.equal(el('total').textContent, '6');
+    assert.equal(el('exportJson').disabled, false);
+    el('exportJson').onclick();
+    assert.equal(JSON.parse(exported).length, 6);
+    el('exportCsv').onclick();
+    assert.equal(downloads, 2);
+  } finally { page.close(); }
+});
+
+test('applying a period during the read, or a failed read, leaves the exports matching the screen', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: Array.from({ length: 6 }, (_, i) => (
+    { id: `c${i}`, userId: `user-${i}`, message: `${i}`, createdAtMs: now - (5 - i) * day })) }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    let exported;
+    w.download = (_name, content) => { exported = JSON.parse([].concat(content).join('')); };
+    const forEachPage = w.ABEMACommentStore.forEachSavedPage;
+    let release, firstPage;
+    let held = new Promise(resolve => { release = resolve; });
+    let reached = new Promise(resolve => { firstPage = resolve; });
+    w.ABEMACommentStore.forEachSavedPage = async (callback, options) => {
+      const pages = [];
+      await forEachPage(list => pages.push(list), { ...options, pageSize: 2 });
+      callback(pages[0]); firstPage(); await held;
+      for (const list of pages.slice(1)) callback(list);
+    };
+    const all = el('showAllHistory').onclick();
+    await reached;
+    el('windowValue').value = '2'; el('windowUnit').value = '1440';
+    const apply = el('applyWindow').onclick();
+    assert.equal(el('exportJson').disabled, true, 'still off until the period is drawn');
+    release(); await Promise.all([all, apply]); await settle();
+    assert.equal(el('total').textContent, '3');
+    assert.equal(el('exportJson').disabled, false);
+    el('exportJson').onclick();
+    assert.deepEqual(exported.map(c => c.id), ['c3', 'c4', 'c5']);
+    // A failed read draws what is left (nothing), says so, and keeps the exports off.
+    w.ABEMACommentStore.forEachSavedPage = async () => { throw new Error('読み取りエラー'); };
+    exported = null;
+    await el('showAllHistory').onclick(); await settle();
+    assert.equal(el('total').textContent, '0');
+    assert.match(el('historyRangeStatus').textContent, /読み込めませんでした: 読み取りエラー/);
+    assert.equal(el('exportJson').disabled, true);
+    el('exportJson').onclick();
+    assert.equal(exported, null);
+    // Trying again works.
+    w.ABEMACommentStore.forEachSavedPage = forEachPage;
+    await el('showAllHistory').onclick(); await settle();
+    assert.equal(el('total').textContent, '6');
+    assert.equal(el('exportJson').disabled, false);
+  } finally { page.close(); }
+});
+
+// #49 review 2: a transfer file may hold comments with no time. The whole history shows
+// them as 時刻不明; periods and the timeline leave them out.
+test('"保存分すべて" shows, searches and exports comments without a time, as 時刻不明', async () => {
+  const now = Date.now(), day = 86400000;
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: [
+    { id: 'a', userId: 'user-a', message: 'one', createdAtMs: now - 2 * day },
+    { id: 'b', userId: 'user-a', message: 'two', createdAtMs: now - day },
+    { id: 'c', userId: 'user-b', message: 'three', createdAtMs: now - 1000 }
+  ] }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    w.ABEMA_TRANSFER_MAX_BYTES = 1024 * 1024;
+    const file = JSON.stringify({ format: 'abema-comment-analyzer-transfer', schemaVersion: 6, extensionVersion: '0.13.4', data: {
+      comments: [...await w.ABEMACommentStore.getAll(), { id: 'x', userId: 'test', message: 'unknown' }] } });
+    await w.importTransferFile({ size: file.length, text: async () => file }); await settle();
+    assert.match(el('availableSpan').textContent, /\/ 4件 \//);
+    await el('showAllHistory').onclick(); await settle();
+    assert.equal(el('total').textContent, '4');
+    assert.match(el('usersBody').textContent, /test/);
+    assert.match(el('timelineTitle').textContent, /時刻不明の1件は推移に含めていません/);
+    el('commentQuery').value = 'unknown'; el('commentQuery').oninput();
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert.match(el('commentStatus').textContent, /1件一致 \/ 分析範囲内 4件/);
+    assert.match(el('commentResults').textContent, /時刻不明/);
+    assert.doesNotMatch(el('commentResults').textContent, /1970/);
+    assert.equal(el('loadReplay').disabled, true, 'a replay needs times');
+    w.selectUser('test');
+    assert.match(el('detailComments').textContent, /時刻不明/);
+    assert.doesNotMatch(el('detailComments').textContent, /1970/);
+    let name, exported;
+    w.download = (n, content) => { name = n; exported = [].concat(content).join(''); };
+    el('exportJson').onclick();
+    assert.deepEqual(JSON.parse(exported).map(c => c.id).sort(), ['a', 'b', 'c', 'x']);
+    el('exportCsv').onclick();
+    assert.equal(name, 'abema-comments.csv');
+    assert.match(exported, /^"","test","unknown",/m);
+    assert.doesNotMatch(exported, /1970/);
+    // A comment without a time saved while everything is on screen is added too.
+    await w.ABEMACommentStore.append([{ id: 'y', userId: 'test', message: 'later unknown' }]);
+    await new Promise(resolve => setTimeout(resolve, 2500)); await settle();
+    assert.equal(el('total').textContent, '5');
+    // A period leaves them out.
+    el('windowValue').value = '3'; el('windowUnit').value = '1440';
+    await el('applyWindow').onclick(); await settle();
+    assert.equal(el('total').textContent, '3');
+    assert.doesNotMatch(el('timelineTitle').textContent, /時刻不明/);
+  } finally { page.close(); }
+});
+
+// #49 review 3: what is typed while the history is read stays, and the progress text
+// ends also when a restore makes the dashboard read everything again.
+test('the period typed during the read stays, and a re-read after a restore clears the progress text', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: Array.from({ length: 3 }, (_, i) => (
+    { id: `c${i}`, userId: `user-${i}`, message: `${i}`, createdAtMs: now - (2 - i) * day })) }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    const forEachPage = w.ABEMACommentStore.forEachSavedPage;
+    let release, firstPage;
+    const held = new Promise(resolve => { release = resolve; });
+    const reached = new Promise(resolve => { firstPage = resolve; });
+    w.ABEMACommentStore.forEachSavedPage = async (callback, options) => {
+      const pages = [];
+      await forEachPage(list => pages.push(list), { ...options, pageSize: 1 });
+      callback(pages[0]); firstPage(); await held;
+      for (const list of pages.slice(1)) callback(list);
+    };
+    const all = el('showAllHistory').onclick();
+    await reached;
+    assert.equal(el('windowValue').value, '', 'entering the mode empties the fields');
+    el('windowValue').value = '7'; el('windowUnit').value = '1440';
+    el('historyAnchor').value = '2026-12-01T12:00';
+    release(); await all; await settle();
+    assert.equal(el('total').textContent, '3');
+    assert.equal(el('windowValue').value, '7');
+    assert.equal(el('historyAnchor').value, '2026-12-01T12:00');
+    assert.doesNotMatch(el('historyRangeStatus').textContent, /読み込んでいます/);
+    w.ABEMACommentStore.forEachSavedPage = forEachPage;
+    // A restore while everything is on screen reads it all again.
+    w.ABEMA_TRANSFER_MAX_BYTES = 1024 * 1024;
+    const file = JSON.stringify({ format: 'abema-comment-analyzer-transfer', schemaVersion: 6, extensionVersion: '0.13.4', data: {
+      comments: [...await w.ABEMACommentStore.getAll(), { id: 'old', userId: 'user-x', message: 'x', createdAtMs: now - 50 * day }] } });
+    await w.importTransferFile({ size: file.length, text: async () => file });
+    for (let i = 0; i < 5; i++) await settle();
+    assert.equal(el('total').textContent, '4');
+    assert.match(el('historyRangeStatus').textContent, /すべてのコメント.*を表示しています/);
+    assert.doesNotMatch(el('historyRangeStatus').textContent, /読み込んでいます/);
+    assert.equal(el('exportJson').disabled, false);
+  } finally { page.close(); }
+});
+
+// #49 review 5: the timeline is counted with binary searches on the time-ordered list;
+// it must give the bars the pass over every comment gave.
+test('the timeline bars from binary searches match a pass over every comment', async () => {
+  const page = await dashboard(fixture());
+  try {
+    const { w } = page;
+    const naive = (list, anchor, binMs, n) => {
+      const bins = Array(n).fill(0); let untimed = 0;
+      for (const c of list) { const t = w.commentTime(c); if (!(t > 0)) { untimed++; continue; }
+        const idx = n - 1 - Math.min(n - 1, Math.floor((anchor - t) / binMs)); if (idx >= 0 && idx < n) bins[idx]++; }
+      return { bins, untimed };
+    };
+    let seed = 7; const random = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    for (let round = 0; round < 50; round++) {
+      const binMs = round % 3 ? 60000 : 1000 / 3, anchor = 1_800_000_000_000;
+      const list = Array.from({ length: 200 }, () => {
+        const r = random();
+        if (r < 0.05) return { userId: 'u', message: '' };
+        // Many on the bar edges, some after the anchor; times are whole milliseconds.
+        const age = r < 0.4 ? Math.round(random() * 14) * binMs : (random() * 14 - 1) * binMs;
+        return { userId: 'u', message: '', createdAtMs: Math.round(anchor - age) };
+      }).sort((a, b) => (w.commentTime(a) || 0) - (w.commentTime(b) || 0));
+      assert.deepEqual(JSON.parse(JSON.stringify(w.timelineBins(list, anchor, binMs, 12))), naive(list, anchor, binMs, 12), `round ${round}`);
+    }
+  } finally { page.close(); }
+});
+
+test('with the whole history on screen, new comments update the counts, users and search results in place', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, comments: [
+    { id: 'ancient', userId: 'user-old', message: '古い 検索語', createdAtMs: now - 60 * day },
+    { id: 'recent', userId: 'user-b', message: '最近', createdAtMs: now - 5000 }
+  ] }));
+  const page = await dashboard(store);
+  try {
+    const { w, el } = page;
+    await el('showAllHistory').onclick(); await settle();
+    el('commentQuery').value = '検索語'; el('commentQuery').oninput();
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert.match(el('commentStatus').textContent, /1件一致 \/ 分析範囲内 2件/);
+    w.selectUser('user-old');
+    // New comments are only filtered themselves.
+    const filterRows = w.ABEMACommentTools.filterRows;
+    const filtered = [];
+    w.ABEMACommentTools.filterRows = (rows, options) => { filtered.push(rows.length); return filterRows(rows, options); };
+    await w.ABEMACommentStore.append([
+      { id: 'live1', userId: 'user-old', message: '新着 検索語', createdAtMs: now },
+      { id: 'live2', userId: 'user-c', message: '新着', createdAtMs: now + 1 }
+    ]);
+    await new Promise(resolve => setTimeout(resolve, 2500)); await settle();
+    assert.equal(el('total').textContent, '4');
+    assert.equal(el('unique').textContent, '3');
+    assert.deepEqual(filtered, [2], 'only the new comments were filtered');
+    assert.match(el('commentStatus').textContent, /2件一致 \/ 分析範囲内 4件/);
+    // Newest first, as a full search would order them.
+    assert.deepEqual([...el('commentResults').querySelectorAll('.msg')].map(m => m.textContent), ['新着 検索語', '古い 検索語']);
+    assert.match(el('detailMeta').textContent, /^2件/);
+    assert.match(el('usersBody').textContent, /user-c/);
+    // Changing the search filters everything again.
+    el('commentOrder').value = 'oldest'; el('commentOrder').onchange();
+    assert.deepEqual(filtered, [2, 4]);
+    assert.deepEqual([...el('commentResults').querySelectorAll('.msg')].map(m => m.textContent), ['古い 検索語', '新着 検索語']);
+    // A mute change rebuilds the rows.
+    await w.toggleMute('user-old'); await settle();
+    el('hideMutedComments').checked = true; el('hideMutedComments').onchange();
+    assert.match(el('commentStatus').textContent, /0件一致 \/ 分析範囲内 4件/);
   } finally { page.close(); }
 });

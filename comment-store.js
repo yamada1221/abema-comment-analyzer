@@ -295,7 +295,7 @@
   }
 
   // Reads the whole history in time order, page by page, inside one readonly
-  // transaction: a restore or clear cannot mix into the result, and a caller such as
+  // transaction (the transfer export; the dashboard uses forEachSavedPage): a restore or clear cannot mix into the result, and a caller such as
   // the transfer export never holds every record object at once. The callback must be
   // synchronous (the transaction closes at the first await). Each record is read once:
   // pages continue after the last time read, and when a page ends inside a run of equal
@@ -332,6 +332,30 @@
     });
   }
 
+  // Reads, in save order, every record saved up to `toSeq` (default: the newest now),
+  // page by page, each page in its own readonly transaction (#49 review). A save waits
+  // at most for one page instead of the whole read, so live capture and "stop discards
+  // what is not sent yet" behave as usual while the dashboard reads a large history.
+  // The result is not one snapshot: a record re-saved meanwhile gets a seq after
+  // `toSeq` and is left out here, so the caller reads it with getSince(toSeq); a reset
+  // meanwhile is told through the revision key. The callback may be async and is awaited
+  // before the next page. Resolves to the `toSeq` used.
+  async function forEachSavedPage(callback, { pageSize = 5000, toSeq = null } = {}) {
+    await ready();
+    const last = toSeq === null || toSeq === undefined ? await lastSeq() : Number(toSeq) || 0;
+    for (let after = 0; after < last;) {
+      const from = after;
+      const records = await transaction('readonly', (store, done) => {
+        store.index('seq').getAll(IDBKeyRange.bound(from, last, true, false), pageSize).onsuccess = event => done(event.target.result);
+      });
+      if (!records.length) break;
+      after = records[records.length - 1]._s;
+      await callback(records.map(fromRecord));
+      if (records.length < pageSize) break;
+    }
+    return last;
+  }
+
   async function stats() {
     await ready();
     return transaction('readonly', (store, done) => {
@@ -351,6 +375,6 @@
     DB_NAME, REVISION_KEY, HISTORY_LOCK, STORAGE_SCHEMA_VERSION, ANALYSIS_DAYS, ANALYSIS_LIMIT,
     keyOf, timeOf, ready, migrateFromStorageLocal,
     append, replaceAll, clear,
-    getAll, getRange, getRecent, getSince, lastSeq, bounds, forEachPage, getByUsers, find, stats
+    getAll, getRange, getRecent, getSince, lastSeq, bounds, forEachPage, forEachSavedPage, getByUsers, find, stats
   };
 })(globalThis);

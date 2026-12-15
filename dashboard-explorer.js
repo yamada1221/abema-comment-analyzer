@@ -3,6 +3,8 @@
   const tools = ABEMACommentTools, el = id => document.getElementById(id);
   const escape = text => String(text ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const date = value => new Date(value).toLocaleString('ja-JP', { timeZone: 'Asia/Tokyo' });
+  // The whole history may hold comments without a time (#49 review): not 1970-01-01.
+  const commentDate = c => tools.time(c) > 0 ? date(tools.time(c)) : '時刻不明';
   let rows = [], matches = [], muted = [], settings = tools.DEFAULT_TAG_SETTINGS, page = 0;
   let tagDirty = false, queryTimer, replayTimer, lastTick = 0, replayShown = -1;
   const replay = new tools.Replay(), pageSize = 100;
@@ -31,7 +33,7 @@
   function cards(list, prefix) {
     return list.map((row,i) => {
       const c = row.comment, uid = String(c.userId);
-      return `<article class="comment-result"><div class="comment-heading"><time>${escape(date(tools.time(c)))}</time>
+      return `<article class="comment-result"><div class="comment-heading"><time>${escape(commentDate(c))}</time>
         <button type="button" data-result-user="${escape(uid)}">${escape(uid)}</button>
         <button type="button" class="mute" data-result-mute="${escape(uid)}">${muted.includes(uid)?'ミュート解除':'ミュート'}</button></div>
         <p class="msg" id="${prefix}-${i}">${highlighted(c.message)}</p>
@@ -57,10 +59,30 @@
     select.innerHTML = choices.map(([value,label]) => `<option value="${escape(value)}">${escape(label)}</option>`).join('');
     select.value = current;
   }
-  function render() {
-    matches = tools.filterRows(rows, { query: el('commentQuery').value, target: el('commentTarget').value,
+  function filterOptions() {
+    return { query: el('commentQuery').value, target: el('commentTarget').value,
       tag: el('commentTagFilter').value, channel: el('commentChannel').value, hideMuted: el('hideMutedComments').checked,
-      mutedUsers: muted, order: el('commentOrder').value });
+      mutedUsers: muted, order: el('commentOrder').value };
+  }
+  // The matches of the last full filter, and the conditions they were found with. With
+  // the whole history on screen, a new comment is only filtered itself and merged in,
+  // instead of normalizing and sorting hundreds of thousands of rows every time (#49 review).
+  let matchedKey = null;
+  function merge(older, newer, order) {
+    const sign = order === 'oldest' ? 1 : -1;
+    const compare = (a,b) => sign*(tools.time(a.comment)-tools.time(b.comment)) || tools.key(a.comment).localeCompare(tools.key(b.comment));
+    const out = new Array(older.length + newer.length);
+    let i = 0, j = 0, k = 0;
+    while (i < older.length && j < newer.length) out[k++] = compare(older[i], newer[j]) <= 0 ? older[i++] : newer[j++];
+    while (i < older.length) out[k++] = older[i++];
+    while (j < newer.length) out[k++] = newer[j++];
+    return out;
+  }
+  function render(added = null) {
+    const conditions = filterOptions(), conditionsKey = JSON.stringify(conditions);
+    if (added && matchedKey === conditionsKey) matches = merge(matches, tools.filterRows(added, conditions), conditions.order);
+    else matches = tools.filterRows(rows, conditions);
+    matchedKey = conditionsKey;
     page = Math.min(page, Math.max(0,Math.ceil(matches.length/pageSize)-1));
     const start = page*pageSize, visible = matches.slice(start,start+pageSize), box = el('commentResults');
     el('commentStatus').textContent = `${matches.length}件一致 / 分析範囲内 ${rows.length}件${matches.length?` / ${start+1}〜${start+visible.length}件表示`:''}`;
@@ -69,7 +91,7 @@
     el('commentPrev').disabled = page === 0;
     el('commentNext').disabled = start+pageSize >= matches.length;
     el('exportCommentResults').disabled = !matches.length;
-    el('loadReplay').disabled = !matches.length;
+    el('loadReplay').disabled = !matches.some(row => tools.time(row.comment) > 0);
   }
   function filterChanged() {
     page = 0;
@@ -81,6 +103,9 @@
   el('clearCommentSearch').onclick = () => { el('commentQuery').value = ''; el('commentTarget').value='message'; el('commentTagFilter').value=''; el('commentChannel').value=''; el('hideMutedComments').checked=false; filterChanged(); };
   el('commentPrev').onclick = () => { page--; render(); };
   el('commentNext').onclick = () => { page++; render(); };
+  // What the rows were last built from: new comments appended to the same list (the
+  // whole history while comments arrive) only add rows for themselves.
+  let built = { comments: null, length: 0, last: undefined, userTags: null, muted: '', settings: '', channels: new Map() };
   el('exportCommentResults').onclick = () => download('abema-comment-search.json', JSON.stringify(matches.map(row => ({...row.comment, userTags:row.tags.map(item=>item.name)})),null,2),'application/json');
   el('autoTagsEnabled').onchange = el('autoTagRules').oninput = () => { tagDirty=true; el('autoTagStatus').textContent='未保存の変更があります。'; };
   el('saveAutoTags').onclick = async () => {
@@ -97,22 +122,42 @@
       await ABEMAAutoUserTags.refresh();
       tagDirty = false;
       await load(false);
-      el('autoTagStatus').textContent = next.enabled ? '保存しました。保存履歴からユーザータグを追加しました。' : '自動付与を停止しました。保存済みのタグは保持します。';
+      el('autoTagStatus').textContent = next.enabled ? '保存しました。直近30日（最新10万件まで）の保存コメントからユーザータグを追加しました。' : '自動付与を停止しました。保存済みのタグは保持します。';
     } catch (error) { el('autoTagStatus').textContent = error.message || String(error); }
     finally { controls.forEach(control => control.disabled = false); }
   };
   function refresh(comments, mutedUsers, config, userTags) {
     settings = tools.normalizeTagSettings(config);
-    const muteChanged = JSON.stringify(muted) !== JSON.stringify(mutedUsers);
-    rows = comments.map(comment => ({ comment, tags: ABEMAUserTags.get(userTags, String(comment.userId))
-      .map(name => ({ name, reason: '投稿者のユーザータグ' })) }));
+    const mutedKey = JSON.stringify(mutedUsers), muteChanged = JSON.stringify(muted) !== mutedKey;
+    const settingsKey = JSON.stringify(settings);
+    // One tag list per user, shared by that user's rows (the rows are only read): with
+    // the whole history on screen there are hundreds of thousands of rows (#48).
+    const tagsByUser = new Map();
+    const tagsOf = uid => {
+      let list = tagsByUser.get(uid);
+      if (!list) tagsByUser.set(uid, list = ABEMAUserTags.get(userTags, uid).map(name => ({ name, reason: '投稿者のユーザータグ' })));
+      return list;
+    };
+    // Only new comments at the end of the same list, with the same tags and mutes: keep
+    // the rows already built and their tag lists (#49 review).
+    const appended = comments === built.comments && comments.length >= built.length &&
+      (built.length === 0 || comments[built.length - 1] === built.last) &&
+      userTags === built.userTags && mutedKey === built.muted && settingsKey === built.settings;
+    let added = null;
+    if (appended) {
+      added = comments.slice(built.length).map(comment => ({ comment, tags: built.tagsOf(String(comment.userId)) }));
+      for (const row of added) rows.push(row);
+    } else {
+      rows = comments.map(comment => ({ comment, tags: tagsOf(String(comment.userId)) }));
+      built = { channels: new Map(), tagsOf };
+    }
+    Object.assign(built, { comments, length: comments.length, last: comments[comments.length - 1], userTags, muted: mutedKey, settings: settingsKey });
     muted = [...mutedUsers];
     options(el('commentTagFilter'), [['','すべてのタグ'], ...[...new Set(Object.values(userTags).flat())].sort().map(name=>[name,name])]);
-    const channels = new Map();
-    for (const row of rows) if(row.comment.pageUrl) channels.set(row.comment.pageUrl,row.comment.pageUrl.replace(/^https:\/\/abema.tv\//,''));
-    options(el('commentChannel'), [['','すべてのページ'], ...channels.entries()]);
+    for (const row of added || rows) if(row.comment.pageUrl && !built.channels.has(row.comment.pageUrl)) built.channels.set(row.comment.pageUrl,row.comment.pageUrl.replace(/^https:\/\/abema.tv\//,''));
+    options(el('commentChannel'), [['','すべてのページ'], ...built.channels.entries()]);
     if (!tagDirty) { el('autoTagsEnabled').checked=settings.enabled; el('autoTagRules').value=settings.rules.map(rule=>`${rule.tag}: ${rule.keywords.join(', ')}`).join('\n'); }
-    render();
+    render(added);
     // Keep the loaded replay fixed while capture and search results continue updating.
     if (muteChanged && replay.rows.length) { replayShown=-1; renderReplay(true); }
   }
@@ -132,7 +177,8 @@
   }
   el('loadReplay').onclick = () => {
     clearTimeout(queryTimer); render(); pause();
-    replay.reset(matches.map(row=>({comment:{...row.comment},tags:row.tags.map(tag=>({...tag}))})));
+    // A replay follows the time of each comment, so comments without one are left out.
+    replay.reset(matches.filter(row=>tools.time(row.comment)>0).map(row=>({comment:{...row.comment},tags:row.tags.map(tag=>({...tag}))})));
     replay.speed=Number(el('replaySpeed').value); replayShown=-1;renderReplay();
   };
   el('replayPlay').onclick = () => {

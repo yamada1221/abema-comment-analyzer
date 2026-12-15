@@ -96,3 +96,25 @@ test('a real dashboard discards a pre-clear incremental snapshot that finishes a
     assert.equal(total, '0');
   } finally { await context.close(); }
 });
+
+test('a real dashboard shows comments older than 30 days with "保存分すべて" (#48)', async () => {
+  const { context, worker, id } = await extension();
+  try {
+    await worker.evaluate(() => {
+      const now = Date.now(), day = 86400000;
+      return ABEMACommentStore.append([
+        { id: 'ancient', userId: 'user-old', message: '100日前', createdAtMs: now - 100 * day },
+        { id: 'month', userId: 'user-a', message: '31日前', createdAtMs: now - 31 * day },
+        { id: 'recent', userId: 'user-b', message: '最近', createdAtMs: now }
+      ]);
+    });
+    const page = await context.newPage();
+    await page.goto(`chrome-extension://${id}/dashboard.html`);
+    await page.evaluate(() => ABEMADashboardReady);
+    await page.click('#showAllHistory');
+    await page.waitForFunction(() => document.getElementById('total').textContent === '3');
+    assert.match(await page.textContent('#usersBody'), /user-old/);
+    assert.match(await page.textContent('#timelineTitle'), /保存分すべて（約100日）/);
+    assert.equal(await page.inputValue('#windowValue'), '');
+  } finally { await context.close(); }
+});

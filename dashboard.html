@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ABEMA コメント分析</title><link rel="stylesheet" href="dashboard.css"></head>
-<body><header><div><h1>ABEMA コメント分析</h1></div><div class="actions"><label>直近 <input id="windowValue" type="number" min="1" max="43200" value="60" style="width:72px"> <select id="windowUnit"><option value="1">分</option><option value="60">時間</option><option value="1440">日</option></select></label><label>基準日時（日本時間・空欄は最新）<input id="historyAnchor" type="datetime-local" aria-describedby="historyRangeStatus"></label><button id="applyWindow">適用</button><button id="showAllHistory">保存分すべて</button><span id="historyRangeStatus" role="status"></span><button id="loadHistory">過去コメントを読み込む</button><button id="cancelHistory" style="display:none">中止</button><button id="exportJson">JSON</button><button id="exportCsv">CSV</button><button id="refresh">更新</button></div></header>
+<body><header><div><h1>ABEMA コメント分析</h1></div><div class="actions"><label>直近 <input id="windowValue" type="number" min="1" max="43200" value="60" style="width:72px"> <select id="windowUnit"><option value="1">分</option><option value="60">時間</option><option value="1440">日</option></select></label><label>基準日時（日本時間・空欄は最新）<input id="historyAnchor" type="datetime-local" aria-describedby="historyRangeStatus"></label><button id="applyWindow">適用</button><button id="showAllHistory" aria-pressed="false" title="最も古い保存コメントから最新までを表示します。件数が多いと読み込みに数秒かかります。">保存分すべて</button><span id="historyRangeStatus" role="status"></span><button id="loadHistory">過去コメントを読み込む</button><button id="cancelHistory" style="display:none">中止</button><button id="exportJson">JSON</button><button id="exportCsv">CSV</button><button id="refresh">更新</button></div></header>
 <main><nav class="section-nav"><a href="#commentExplorer">コメント検索</a><a href="#commentReplay">リプレイ</a><a href="#userAnalysis">投稿者</a><a href="#captureSettings">自動起動・設定</a></nav><p id="backgroundCaptureStatus" class="muted-text" role="status"></p><div id="historyStatus" style="margin:0 0 12px;color:#aaa"></div>
 
 <section class="summary"><div><b id="total">0</b><span>コメント</span></div><div><b id="unique">0</b><span>投稿者</span></div><div><b id="topShare">0%</b><span>上位10人の占有率</span></div><div><b id="muted">0</b><span>ミュート中</span></div></section>
@@ -18,8 +18,8 @@
   </div>
   <div class="actions"><button id="clearCommentSearch" type="button">条件をクリア</button><button id="exportCommentResults" type="button">検索結果JSON</button></div>
   <details class="auto-tag-settings"><summary>ユーザータグの自動付与</summary>
-    <p class="muted-text">保存履歴のコメントから「絵文字のみ」「URLあり」「同文反復（同じ本文を3件以上）」「高頻度投稿（自動ミュート設定の件数・秒数）」を投稿者のタグに追加します。手動タグと合わせて12個まで。タグでの検索・絞り込み・編集に使えます。タグ付けだけではミュートしません。</p>
-    <p class="muted-text">タグは履歴の保存期限後や自動付与をOFFにした後も残ります。ユーザータグから外して保存した名前は、その人には自動で付け直しません。再び付ける場合は手動で追加してください。</p>
+    <p class="muted-text">直近30日（最新10万件まで）の保存コメントから「絵文字のみ」「URLあり」「同文反復（同じ本文を3件以上）」「高頻度投稿（自動ミュート設定の件数・秒数）」を投稿者のタグに追加します。手動タグと合わせて12個まで。タグでの検索・絞り込み・編集に使えます。タグ付けだけではミュートしません。対象外の古いコメントは再判定しません。すでに投稿者に付いたタグは残ります。</p>
+    <p class="muted-text">タグはコメント履歴を削除した後や自動付与をOFFにした後も残ります。ユーザータグから外して保存した名前は、その人には自動で付け直しません。再び付ける場合は手動で追加してください。</p>
     <label><input id="autoTagsEnabled" type="checkbox" checked>ユーザータグを自動で付ける</label>
     <label for="autoTagRules">追加ルール（1行1タグ、キーワードのいずれかに一致）</label>
     <textarea id="autoTagRules" rows="3" placeholder="災害情報: 地震, 津波&#10;交通情報: 電車, 運休"></textarea>
@@ -54,7 +54,7 @@
 <aside><h2 id="detailTitle">投稿者を選択</h2><div id="detailMeta"></div>
 <div id="tagEditor" hidden>
   <label for="userTagsInput">ユーザータグ</label>
-  <p class="muted-text" id="tagHelp">カンマ・読点・改行で区切って複数登録できます。1つ32文字、12個まで。コメントの保存期限後も残ります。</p>
+  <p class="muted-text" id="tagHelp">カンマ・読点・改行で区切って複数登録できます。1つ32文字、12個まで。コメント履歴を削除しても残ります。</p>
   <textarea id="userTagsInput" rows="2" aria-describedby="tagHelp" placeholder="例: 要観察, 定型文, グループA"></textarea>
   <div class="tag-presets"><button type="button" data-tag-preset="要観察">要観察</button><button type="button" data-tag-preset="定型文">定型文</button><button type="button" data-tag-preset="掛け合い">掛け合い</button><button type="button" data-tag-preset="連投">連投</button></div>
   <div class="tag-buttons"><button id="saveUserTags" type="button">タグを保存</button><button id="resetUserTags" type="button">保存済みに戻す</button><button id="clearUserTags" type="button">すべて外す</button></div>
