@@ -507,7 +507,15 @@ function refreshStoredComments(){
         if(whole){storedCommentIndex=new Map();storedComments=[];comments=[];setPeriodExportsReady(false);}
         internedStrings=new Map();
         const index=new Map();
-        try{for(const r of ranges)await readCommentRange(r,index,version,seq);}
+        let readSeq=seq,caughtUp=[];
+        try{
+          for(const r of ranges)await readCommentRange(r,index,version,seq);
+          // The pages are read in separate transactions and stop at `seq`: a comment
+          // re-saved meanwhile is missing from them (or is its old copy). Read what was
+          // saved since before the first draw, so the exports never hold an incomplete
+          // list (#49 re-review 2).
+          if(version===commentsResetVersion)({comments:caughtUp,lastSeq:readSeq}=await ABEMACommentStore.getSince(seq));
+        }
         catch(error){
           if(error instanceof CommentReadSuperseded||version!==commentsResetVersion)continue;
           // Nothing is held any more: show that, and say why, instead of the old view.
@@ -516,8 +524,18 @@ function refreshStoredComments(){
           throw error;
         }
         if(version!==commentsResetVersion)continue;
+        for(const c of caughtUp){
+          const key=ABEMACommentStore.keyOf(c);
+          index.delete(key);
+          if(inCommentRanges(ABEMACommentStore.timeOf(c),ranges))index.set(key,compactComment(c));
+        }
+        if(caughtUp.length){
+          const latest=await ABEMACommentStore.bounds();
+          if(version!==commentsResetVersion)continue;
+          storeBounds=latest;storeBoundsAt=Date.now();
+        }
         storedCommentIndex=index;
-        storedCommentsSeq=seq;loadedRanges=ranges;
+        storedCommentsSeq=readSeq;loadedRanges=ranges;
         loadedCommentsVersion=version;
         storedComments=sortedStoredComments();
         // Every completed read of the whole history ends here, also a re-read after a

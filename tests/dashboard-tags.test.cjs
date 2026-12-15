@@ -1788,6 +1788,64 @@ test('the whole history read in pages has no duplicates or gaps with saves, re-s
   } finally { restore(); page.close(); }
 });
 
+// #49 re-review 2: comments re-saved during the read (no new IDs) must be in the first
+// draw and its exports, not only after the next automatic refresh. The saves here notify
+// nothing, so no automatic refresh can fill the gap.
+test('the first draw of the whole history already holds comments re-saved during the read', async () => {
+  const day = 86400000, now = Date.now();
+  const initial = Array.from({ length: 11 }, (_, i) => ({ id: `c${i}`, userId: `user-${i}`, message: `元${i}`, createdAtMs: now - (40 - i) * day }));
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: initial }));
+  const page = await dashboard(store, { historyPageSize: 2 });
+  let writes = null, pending = null;
+  const restore = hookHistoryPages((pages, seen) => {
+    if (pages !== 1) return;
+    const read = seen[1], unread = initial.map(c => c.id).find(id => !seen.includes(id) && id !== 'c10');
+    pending = [read, unread];
+    writes = Promise.all([
+      store.env.testStore.append([{ ...initial.find(c => c.id === read), message: '更新(読んだ後)' }]),
+      store.env.testStore.append([{ ...initial.find(c => c.id === unread), message: '更新(読む前)', createdAtMs: now - 50 * day }])
+    ]);
+  });
+  try {
+    const { w, el } = page;
+    let exported = null;
+    w.download = (_name, text) => { exported = JSON.parse([].concat(text).join('')); };
+    await el('showAllHistory').onclick();
+    assert.ok(writes, 'no write was made during the read'); await writes;
+    assert.equal(el('exportJson').disabled, false);
+    el('exportJson').onclick();
+    const stored = await store.env.comments();
+    assert.equal(stored.length, 11);
+    assert.equal(el('total').textContent, '11');
+    assert.equal(new Set(exported.map(c => c.id)).size, exported.length, 'a comment is shown twice');
+    assert.deepEqual(byTimeAndId(exported), byTimeAndId(stored));
+    for (const id of pending) assert.match(exported.find(c => c.id === id).message, /^更新/);
+  } finally { restore(); page.close(); }
+});
+
+test('if reading what was saved during the whole-history read fails, the exports stay off and the page says so', async () => {
+  const day = 86400000, now = Date.now();
+  const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: Array.from({ length: 6 }, (_, i) => (
+    { id: `c${i}`, userId: `user-${i}`, message: `${i}`, createdAtMs: now - (20 - i) * day })) }));
+  const page = await dashboard(store, { historyPageSize: 2 });
+  try {
+    const { w, el } = page;
+    let downloads = 0;
+    w.download = () => { downloads++; };
+    const getSince = w.ABEMACommentStore.getSince;
+    w.ABEMACommentStore.getSince = async () => { throw new Error('差分の読み取りエラー'); };
+    await el('showAllHistory').onclick();
+    w.ABEMACommentStore.getSince = getSince;
+    assert.equal(el('exportJson').disabled, true);
+    el('exportJson').onclick();
+    assert.equal(downloads, 0);
+    assert.match(el('historyRangeStatus').textContent, /読み込めませんでした: 差分の読み取りエラー/);
+    await el('showAllHistory').onclick(); await settle();
+    assert.equal(el('total').textContent, '6');
+    assert.equal(el('exportJson').disabled, false);
+  } finally { page.close(); }
+});
+
 test('a restore while the whole history is read in pages shows only the restored comments', async () => {
   const day = 86400000, now = Date.now();
   const store = fixture(data => ({ ...data, analysisWindowMinutes: 60, comments: Array.from({ length: 12 }, (_, i) => (
