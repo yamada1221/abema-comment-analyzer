@@ -15,6 +15,11 @@
   let historyCancelled = false;
   let oldestSeenAt = Infinity;
   let commentPanelOpening = null;
+  // Route (pathname) whose comment panel this page already tried to open while
+  // recording. null means "not yet", e.g. after a load or after recording stops.
+  let autoOpenRoute = null;
+  let routeWatch = null;
+  const LIVE_ROUTE = /^\/now-on-air\/[^/]+/;
 
   const isComment = (value) => value && typeof value === 'object' &&
     typeof value.message === 'string' && value.message.length > 0 &&
@@ -486,6 +491,34 @@
 
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+  // Since 2026-12 the watch page first shows program details in the side panel,
+  // and ABEMA requests comments only after the comment button is pressed. While
+  // recording, open the panel once per page load and once per route. If the
+  // viewer closes it on that route, leave it closed.
+  function autoOpenCommentPanel() {
+    if (!started || !captureAllowed) return;
+    const route = location.pathname;
+    if (autoOpenRoute === route) return;
+    autoOpenRoute = route;
+    if (!LIVE_ROUTE.test(route)) return;
+    // openCommentPanel shares an in-flight open (automatic recording, dashboard),
+    // so this cannot press the button a second time and close the panel.
+    openCommentPanel(`auto-${Date.now()}`);
+  }
+
+  function updateRouteWatch() {
+    if (captureAllowed && started) {
+      // ABEMA changes routes with the History API. A light check also covers
+      // pushState calls that fire no event.
+      if (routeWatch === null) routeWatch = setInterval(autoOpenCommentPanel, 1000);
+      autoOpenCommentPanel();
+    } else {
+      if (routeWatch !== null) clearInterval(routeWatch);
+      routeWatch = null;
+      autoOpenRoute = null;
+    }
+  }
+
   async function loadHistory(requestId) {
     if (!captureAllowed) {
       emitProgress({ status: 'error', requestId, message: '記録を開始してから過去コメントを読み込んでください。' });
@@ -604,6 +637,8 @@
     if (started || !document.documentElement) return;
     started = true;
     updateObservation();
+    updateRouteWatch();
+    window.addEventListener('popstate', autoOpenCommentPanel);
     window.postMessage({ source: SOURCE, type: 'BRIDGE_READY' }, '*');
   }
 
@@ -624,6 +659,7 @@
         historyCancelled = true;
       }
       updateObservation();
+      updateRouteWatch();
     } else if (data.type === 'SET_MUTED_USERS') {
       mutedUsers = new Set((data.payload || []).map(String));
       applyMute();
