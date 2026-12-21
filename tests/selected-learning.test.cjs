@@ -81,19 +81,20 @@ test('malformed and over-limit explicit examples are rejected, not truncated',()
   assert.throws(()=>model.addSelectedSample(samples,post('overflow','u','超過'),now),/200/);
   assert.equal(model.addSelectedSample(samples,post('id0','u','文0'),now).samples.length,200);
 });
-test('a plan switch changes active selections without dropping saved examples', () => {
+test('only a developer build uses 1000 selections; everyone else stays at 200 without losing saved examples', () => {
   const saved = {version:1, samples:Array.from({length:999}, (_, i) =>
-    ({...selected().samples[0], commentId:'paid' + i}))};
-  const full = model.addSelectedSample(saved, source, now, 'paid');
+    ({...selected().samples[0], commentId:'dev' + i}))};
+  const full = model.addSelectedSample(saved, source, now, true);
   assert.equal(full.samples.length, 1000);
-  assert.throws(() => model.addSelectedSample(full, post('over','u','文'), now, 'paid'), /1000/);
-  for (const entitlement of [undefined, false, 'free', {}, 'unknown']) {
-    assert.equal(model.activeSelectedSamples(full, entitlement).samples.length, 200);
-    assert.throws(() => model.addSelectedSample(full, post('new','u','新規'), now, entitlement), /200/);
+  assert.throws(() => model.addSelectedSample(full, post('over','u','文'), now, true), /1000/);
+  for (const developer of [undefined, false, 'paid', 'free', 'true', 1, {}, 'unknown']) {
+    assert.equal(model.activeSelectedSamples(full, developer).samples.length, 200);
+    assert.throws(() => model.addSelectedSample(full, post('new','u','新規'), now, developer), /200/);
     assert.equal(model.normalizeSelectedSamples(full).samples.length, 1000);
   }
   assert.equal(model.analyze([], [], [], {learningSelectedSamples:full}).selectedSamples, 200);
-  assert.equal(model.analyze([], [], [], {entitlement:'paid', learningSelectedSamples:full}).selectedSamples, 1000);
+  assert.equal(model.analyze([], [], [], {entitlement:'paid', learningSelectedSamples:full}).selectedSamples, 200);
+  assert.equal(model.analyze([], [], [], {developer:true, learningSelectedSamples:full}).selectedSamples, 1000);
   assert.throws(() => model.normalizeSelectedSamples({version:1, samples:[...full.samples, full.samples[0]]}));
 });
 test('HTML-looking text and unusual IDs remain literal sample data',()=>{
@@ -101,4 +102,24 @@ test('HTML-looking text and unusual IDs remain literal sample data',()=>{
   const sample=model.addSelectedSample(undefined,c,now).samples[0];
   assert.equal(sample.userId,'__proto__');assert.equal(sample.message,c.message);
   assert.equal({}.polluted,undefined);
+});
+
+test('the larger limits follow only an unpacked (development) install', async () => {
+  const load = chrome => {
+    const c = vm.createContext({chrome});
+    vm.runInContext(fs.readFileSync(path.join(__dirname,'../learning-model.js'),'utf8'), c);
+    return c.ABEMACommentLearning;
+  };
+  const self = installType => ({management:{getSelf: async () => ({installType})}});
+  assert.equal(await load(self('development')).isDeveloperInstall(), true);
+  for (const installType of ['normal', 'sideload', 'admin', 'other', undefined]) {
+    assert.equal(await load(self(installType)).isDeveloperInstall(), false);
+  }
+  assert.equal(await load(undefined).isDeveloperInstall(), false);
+  assert.equal(await load({}).isDeveloperInstall(), false);
+  assert.equal(await load({management:{getSelf: async () => { throw new Error('denied'); }}}).isDeveloperInstall(), false);
+  const standard = load(self('normal'));
+  assert.deepEqual({...standard.limits(await standard.isDeveloperInstall())}, {selectedSamples:200, trainingUsers:200});
+  const developer = load(self('development'));
+  assert.deepEqual({...developer.limits(await developer.isDeveloperInstall())}, {selectedSamples:1000, trainingUsers:1000});
 });

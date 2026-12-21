@@ -25,12 +25,13 @@
     const [comments, data] = await Promise.all([
       root.ABEMACommentStore.getRecent(),
       root.ABEMALearningMemoryStore.withLock(async store => ({
-        ...await chrome.storage.local.get(['mutedUsers', 'learningAutoMutedUsers', 'learningSelectedSamples', 'entitlement']),
+        ...await chrome.storage.local.get(['mutedUsers', 'learningAutoMutedUsers', 'learningSelectedSamples']),
+        developer: await root.ABEMACommentLearning.isDeveloperInstall(),
         learningMemory: await store.read()
       }))
     ]);
     const result = root.ABEMACommentLearning.analyze(comments, (data.mutedUsers || []).map(String), cfg.whitelistUsers || [],
-      { ...cfg, entitlement: data.entitlement, learningMemory: data.learningMemory,
+      { ...cfg, developer: data.developer, learningMemory: data.learningMemory,
         learningSelectedSamples: data.learningSelectedSamples,
         learningTrainingExcludedUsers: (data.learningAutoMutedUsers || []).map(String) });
     const candidates = result.candidates || [];

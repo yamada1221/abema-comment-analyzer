@@ -54,6 +54,7 @@ async function dashboard(store, options = {}) {
   });
   const w = dom.window;
   w.chrome = {
+    ...(options.installType ? { management: { getSelf: async () => ({ installType: options.installType }) } } : {}),
     storage: { local: store.local, onChanged: { addListener: listener => store.listeners.push(listener) } },
     runtime: { getManifest: () => ({ version: '0.11.0' }), sendMessage: message => message.type === 'PREVIEW_LEARNING_CANDIDATES'
       ? w.ABEMALearningPreview.preview(message.moderation, { force: message.force === true }) : w.ABEMAModerationStore.apply(message) }
@@ -471,16 +472,33 @@ test('transfer preserves inactive selections and memory while the destination co
     assert.equal(backup.data.learningSelectedSamples.samples.length, 201);
     assert.equal(backup.data.learningMemory.samples.length, 201);
     assert.equal(Object.hasOwn(backup.data,'entitlement'), false);
+    // The old development switch no longer raises the limit.
     await store.local.set({entitlement:'paid'}); await settle();
-    assert.match(page.el('learningSelectedCount').textContent, /201 \/ 1000/);
-    assert.equal(page.el('learningUserLimit').textContent, '1000');
-    assert.equal(page.el('detailComments').querySelector('[data-learncomment]').disabled, false);
-    data.entitlement = 'free';
-    await restore();
-    assert.equal(store.state.entitlement, 'paid');
-    await store.local.set({entitlement:'free'}); await settle();
+    assert.match(page.el('learningSelectedCount').textContent, /200 \/ 200件（保存 201件）/);
+    assert.equal(page.el('learningUserLimit').textContent, '200');
     await page.el('learningSelectedList').querySelector('[data-selected-remove="200"]').onclick();
     assert.equal(store.state.learningSelectedSamples.samples.length, 200);
+  } finally { page.close(); }
+});
+
+test('only the unpacked developer build shows and uses the 1000 limit', async () => {
+  const store = fixture(), now = Date.now();
+  const samples = Array.from({length:201}, (_, i) => ({commentId:'s' + i, userId:'u' + i, message:'sample',
+    createdAtMs:now-i, selectedAt:now}));
+  await store.local.set({learningSelectedSamples:{version:1, samples}});
+  for (const installType of ['normal', 'sideload']) {
+    const page = await dashboard(store, {installType});
+    try {
+      assert.equal(page.el('learningUserLimit').textContent, '200');
+      assert.match(page.el('learningSelectedCount').textContent, /200 \/ 200件（保存 201件）/);
+    } finally { page.close(); }
+  }
+  const page = await dashboard(store, {installType:'development'});
+  try {
+    assert.equal(page.el('learningUserLimit').textContent, '1000');
+    assert.equal(page.el('learningSelectedCount').textContent, '201 / 1000件');
+    page.w.selectUser('user-a');
+    assert.equal(page.el('detailComments').querySelector('[data-learncomment]').disabled, false);
   } finally { page.close(); }
 });
 
