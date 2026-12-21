@@ -97,6 +97,8 @@ async function renderDeveloperLimit() {
   $('developerLimitState').textContent = install ? '未パッケージで読み込んでいるため、上限は1000です。' :
     unlocked ? '合言葉で上限を1000にしています。' : '';
   $('developerLock').disabled = !unlocked;
+  // Hidden in builds without a passphrase hash, unless something is unlocked to undo.
+  $('developerLimitSettings').hidden = !install && !unlocked && !ABEMACommentLearning.developerUnlockEnabled();
   $('developerUnlock').disabled = install || unlocked || !ABEMACommentLearning.developerUnlockEnabled();
 }
 $('developerUnlock').onclick = async () => {
