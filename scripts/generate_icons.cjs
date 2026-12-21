@@ -1,10 +1,13 @@
 'use strict';
-// Deterministically reproduce the original, non-ABEMA icon artwork.
+// Deterministically draw the extension icons (original, non-ABEMA artwork).
+// DESIGN picks one: 'bars' (blue tile, clear bar chart), 'mono' (black and
+// white), or 'original' (the speech bubble used up to v0.13.5).
 // No npm packages, remote resources or image libraries are required.
 const fs = require('node:fs');
 const path = require('node:path');
 const root = path.resolve(__dirname, '..');
 const sizes = [16, 32, 48, 128];
+const DESIGN = 'mono';
 
 function rounded(x, y, x0, y0, w, h, radius) {
   const dx = Math.max(x0 + radius - x, 0, x - (x0 + w - radius));
@@ -21,7 +24,7 @@ function triangle(x, y, a, b, c) {
   return !((d1 < 0 || d2 < 0 || d3 < 0) && (d1 > 0 || d2 > 0 || d3 > 0));
 }
 
-function sample(x, y) {
+function sampleOriginal(x, y) {
   const bubble = rounded(x, y, 18, 18, 92, 79, 21);
   const tail = triangle(x, y, [44, 90], [37, 109], [68, 93]);
   if (!bubble && !tail) return [0, 0, 0, 0];
@@ -43,7 +46,61 @@ function sample(x, y) {
   return [Math.round(r), Math.round(green), Math.round(blue), 255];
 }
 
-function raster(size) {
+const inRect = (x, y, [x0, y0, w, h]) => x >= x0 && x < x0 + w && y >= y0 && y < y0 + h;
+
+// Layouts in pixels of their own grid; small sizes are drawn on the pixel grid
+// so bars stay crisp at 16 and 32 px. 48 and 128 share the 128-unit layout.
+function layout(design, size) {
+  if (size <= 16) {
+    const L = { grid: 16, tile: [1, 1, 14, 14, 3],
+      bars: [[4, 8, 2, 4], [7, 5, 2, 7], [10, 7, 2, 5]], base: [3, 12, 10, 1], axis: null, accent: 1 };
+    if (design === 'mono') Object.assign(L, { bars: [[5, 8, 2, 4], [8, 5, 2, 7], [11, 7, 2, 5]],
+      base: [3, 12, 11, 1], axis: [3, 3, 1, 10] });
+    return L;
+  }
+  if (size <= 32) {
+    const L = { grid: 32, tile: [1, 1, 30, 30, 6],
+      bars: [[7, 15, 4, 9], [14, 9, 4, 15], [21, 12, 4, 12]], base: [5, 24, 22, 2], axis: null, accent: 1 };
+    if (design === 'mono') Object.assign(L, { bars: [[10, 15, 4, 9], [16, 9, 4, 15], [22, 12, 4, 12]],
+      base: [6, 24, 21, 2], axis: [6, 6, 2, 20] });
+    return L;
+  }
+  const bottom = 90, heights = [28, 46, 36, 58];
+  const mk = (left, w, gap) => heights.map((h, i) => [left + i * (w + gap), bottom - h, w, h]);
+  const L = { grid: 128, tile: [16, 16, 96, 96, 20], bars: mk(29, 13, 6),
+    base: [25, 90, 78, 4], axis: null, accent: 3 };
+  if (design === 'mono') Object.assign(L, { bars: mk(39, 12, 5), base: [27, 90, 77, 4],
+    axis: [27, 28, 4, 66], outline: 2.5 });
+  return L;
+}
+
+function sampler(design, size) {
+  const L = layout(design, size), k = 128 / L.grid;
+  const s = a => a.map(v => v * k);
+  const [tx, ty, tw, th, tr] = s(L.tile);
+  const bars = L.bars.map(s), base = s(L.base), axis = L.axis && s(L.axis);
+  return (x, y) => {
+    if (!rounded(x, y, tx, ty, tw, th, tr)) return [0, 0, 0, 0];
+    if (design === 'mono') {
+      if (L.outline && !rounded(x, y, tx + L.outline, ty + L.outline, tw - 2 * L.outline, th - 2 * L.outline, tr - L.outline))
+        return [96, 100, 108, 255];
+      if (bars.some(b => inRect(x, y, b)) || inRect(x, y, base) || (axis && inRect(x, y, axis)))
+        return [245, 246, 247, 255];
+      return [18, 20, 24, 255];
+    }
+    if (bars.some((b, i) => i === L.accent && inRect(x, y, b))) return [255, 200, 87, 255];
+    if (bars.some(b => inRect(x, y, b)) || inRect(x, y, base)) return [246, 252, 250, 255];
+    const t = Math.min(1, Math.max(0, (y - ty) / th)), g = (x - tx) / tw;
+    return [Math.round(30 - 12 * t + 4 * g), Math.round(140 - 40 * t - 4 * g), Math.round(184 - 26 * t), 255];
+  };
+}
+
+function samplerFor(design, size) {
+  return design === 'original' ? sampleOriginal : sampler(design, size);
+}
+
+function raster(size, design) {
+  const sample = samplerFor(design, size);
   const stride = size * 4 + 1;
   const raw = new Uint8Array(stride * size);
   const scale = 128 / size;
@@ -92,8 +149,8 @@ function chunk(type, data) {
   return [...be32(data.length), ...bytes, ...be32(crc32(bytes))];
 }
 
-function png(size) {
-  const raw = raster(size);
+function png(size, design = DESIGN) {
+  const raw = raster(size, design);
   const deflate = [0x78, 0x01]; // zlib + uncompressed DEFLATE blocks
   for (let pos = 0; pos < raw.length; pos += 65535) {
     const length = Math.min(65535, raw.length - pos);
