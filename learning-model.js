@@ -34,11 +34,71 @@
     return set;
   }
 
-  const FREE_LIMITS = Object.freeze({ selectedSamples: 200, trainingUsers: 200 });
-  const PAID_LIMITS = Object.freeze({ selectedSamples: 1000, trainingUsers: 1000 });
+  // Everyone gets the standard limits. The developer gets the larger ones on an unpacked
+  // build ("Load unpacked", installType "development") or after the passphrase below.
+  const STANDARD_LIMITS = Object.freeze({ selectedSamples: 200, trainingUsers: 200 });
+  const DEVELOPER_LIMITS = Object.freeze({ selectedSamples: 1000, trainingUsers: 1000 });
   const PER_USER = 40;
-  function limits(entitlement) {
-    return entitlement === 'paid' ? PAID_LIMITS : FREE_LIMITS;
+  function limits(developer) {
+    return developer === true ? DEVELOPER_LIMITS : STANDARD_LIMITS;
+  }
+  // Store installs can also reach the developer limits with a passphrase entered on the
+  // dashboard. The passphrase is never stored or sent: PBKDF2 turns it into a token, the
+  // token is kept in chrome.storage.local, and only SHA-256(token) is written here. A
+  // stored token cannot be forged from this value, so a guessed storage flag no longer
+  // works. Empty means the passphrase is disabled. Make the value with
+  // `node scripts/developer_unlock_hash.cjs` and paste the 64 hex digits below.
+  const DEVELOPER_UNLOCK_SHA256 = '';
+  const DEVELOPER_UNLOCK_SALT = 'abema-comment-analyzer/developer-limit/v1';
+  const DEVELOPER_UNLOCK_ITERATIONS = 600000;
+  const DEVELOPER_UNLOCK_MIN_LENGTH = 16;
+  const DEVELOPER_UNLOCK_KEY = 'developerUnlock';
+  const HEX_256 = /^[0-9a-f]{64}$/;
+  const toHex = buffer => [...new Uint8Array(buffer)].map(b => b.toString(16).padStart(2, '0')).join('');
+  const fromHex = hex => new Uint8Array(hex.match(/../g).map(h => parseInt(h, 16)));
+  function developerUnlockEnabled() { return HEX_256.test(DEVELOPER_UNLOCK_SHA256); }
+  async function developerUnlockTokenValid(token) {
+    if (!developerUnlockEnabled() || typeof token !== 'string' || !HEX_256.test(token)) return false;
+    try {
+      return toHex(await globalThis.crypto.subtle.digest('SHA-256', fromHex(token))) === DEVELOPER_UNLOCK_SHA256;
+    } catch (_) { return false; }
+  }
+  async function deriveDeveloperUnlockToken(passphrase) {
+    const subtle = globalThis.crypto.subtle, encode = text => new TextEncoder().encode(text);
+    const key = await subtle.importKey('raw', encode(passphrase), 'PBKDF2', false, ['deriveBits']);
+    return toHex(await subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: encode(DEVELOPER_UNLOCK_SALT),
+      iterations: DEVELOPER_UNLOCK_ITERATIONS }, key, 256));
+  }
+  async function unlockDeveloper(passphrase) {
+    if (!developerUnlockEnabled()) return { ok: false, reason: 'disabled' };
+    if (typeof passphrase !== 'string' || [...passphrase].length < DEVELOPER_UNLOCK_MIN_LENGTH) return { ok: false, reason: 'short' };
+    const token = await deriveDeveloperUnlockToken(passphrase);
+    if (!await developerUnlockTokenValid(token)) return { ok: false, reason: 'mismatch' };
+    await globalThis.chrome.storage.local.set({ [DEVELOPER_UNLOCK_KEY]: token });
+    return { ok: true };
+  }
+  async function lockDeveloper() { await globalThis.chrome.storage.local.remove(DEVELOPER_UNLOCK_KEY); }
+  async function isDeveloperUnlocked() {
+    try {
+      const stored = await globalThis.chrome?.storage?.local?.get?.(DEVELOPER_UNLOCK_KEY);
+      return await developerUnlockTokenValid(stored?.[DEVELOPER_UNLOCK_KEY]);
+    } catch (_) { return false; }
+  }
+  // True for the developer's unpacked build, or after the developer passphrase.
+  async function isDeveloper() {
+    return await isDeveloperInstall() || await isDeveloperUnlocked();
+  }
+  let developerInstallCheck = null;
+  function isDeveloperInstall() {
+    if (!developerInstallCheck) {
+      developerInstallCheck = (async () => {
+        try {
+          const self = await globalThis.chrome?.management?.getSelf?.();
+          return self?.installType === 'development';
+        } catch (_) { return false; }
+      })();
+    }
+    return developerInstallCheck;
   }
   const SELECTED_MATCH_THRESHOLD = 0.70;
   const SELECTED_MIN_MATCHES = 2;
@@ -53,7 +113,7 @@
   // Explicit examples are independent of mute status and history retention.
   function normalizeSelectedSamples(value) {
     if (value === undefined) return { version: 1, samples: [] };
-    if (!value || value.version !== 1 || !Array.isArray(value.samples) || value.samples.length > PAID_LIMITS.selectedSamples) {
+    if (!value || value.version !== 1 || !Array.isArray(value.samples) || value.samples.length > DEVELOPER_LIMITS.selectedSamples) {
       throw new Error('指定した学習コメントの保存形式が正しくありません。');
     }
     const samples = new Map();
@@ -73,12 +133,12 @@
     return { version: 1, samples: [...samples.values()] };
   }
 
-  function activeSelectedSamples(value, entitlement) {
+  function activeSelectedSamples(value, developer) {
     const {samples} = normalizeSelectedSamples(value);
-    return {version: 1, samples: samples.slice(0, limits(entitlement).selectedSamples)};
+    return {version: 1, samples: samples.slice(0, limits(developer).selectedSamples)};
   }
 
-  function addSelectedSample(value, comment, now = Date.now(), entitlement) {
+  function addSelectedSample(value, comment, now = Date.now(), developer) {
     const current = normalizeSelectedSamples(value);
     const sample = normalizeSelectedSamples({ version: 1, samples: [{
       // Keep the same ID precedence as selectedCommentKey, including restored metadata.
@@ -87,14 +147,14 @@
       selectedAt: now
     }] }).samples[0];
     if (current.samples.some(c => c.key === sample.key)) return current;
-    const limit = limits(entitlement).selectedSamples;
+    const limit = limits(developer).selectedSamples;
     if (current.samples.length >= limit) throw new Error(`学習コメントは${limit}件までです。不要な指定を解除してください。`);
     return { version: 1, samples: [...current.samples, sample] };
   }
 
   // Bounded, normalized samples; no raw page titles or full comment archive.
-  function updateMemory(memory, comments, mutedUsers, excludedUsers = [], now = Date.now(), {entitlement, trainingOnly = false} = {}) {
-    const limit = limits(entitlement).trainingUsers;
+  function updateMemory(memory, comments, mutedUsers, excludedUsers = [], now = Date.now(), {developer, trainingOnly = false} = {}) {
+    const limit = limits(developer).trainingUsers;
     const allowed = new Set((mutedUsers || []).map(String));
     for (const id of excludedUsers) allowed.delete(String(id));
     const grouped = new Map();
@@ -116,9 +176,9 @@
     if (Array.isArray(memory?.samples)) memory.samples.forEach(collect);
     let inactive = [];
     if (grouped.size > limit) {
-      // A downgrade freezes overflow sources at their last stored samples. They
+      // A lower limit freezes overflow sources at their last stored samples. They
       // still follow the usual expiry, unmute and exclusion rules above.
-      const saved = rankedGroups().slice(0, PAID_LIMITS.trainingUsers);
+      const saved = rankedGroups().slice(0, DEVELOPER_LIMITS.trainingUsers);
       inactive = saved.slice(limit);
       allowed.clear();
       for (const list of saved.slice(0, limit)) allowed.add(list[0].userId);
@@ -309,11 +369,11 @@
     const muted = new Set((mutedUsers || []).map(String));
     const trainingExcluded = new Set((settings.learningTrainingExcludedUsers || []).map(String));
     const whitelist = new Set((whitelistUsers || []).map(String));
-    const selected = activeSelectedSamples(settings.learningSelectedSamples, settings.entitlement);
+    const selected = activeSelectedSamples(settings.learningSelectedSamples, settings.developer);
     if (selected.samples.length) return analyzeSelected(currentProfiles, selected, muted, whitelist, settings);
     const now = Number(options.now) || Date.now();
     const memory = updateMemory(options.learningMemory, comments, [...muted], [...trainingExcluded, ...whitelist], now,
-      {entitlement: settings.entitlement, trainingOnly: true});
+      {developer: settings.developer, trainingOnly: true});
     const profiles = new Map(currentProfiles);
     for (const id of muted) profiles.delete(id);
     for (const [id, profile] of buildProfiles(memory.samples, 40)) profiles.set(id, profile);
@@ -388,6 +448,8 @@
   }
 
   globalThis.ABEMACommentLearning = { analyze, normalizeMessage, updateMemory,
-    selectedCommentKey, normalizeSelectedSamples, activeSelectedSamples, addSelectedSample, limits, PER_USER,
+    selectedCommentKey, normalizeSelectedSamples, activeSelectedSamples, addSelectedSample, limits, isDeveloperInstall, isDeveloperUnlocked, isDeveloper,
+    unlockDeveloper, lockDeveloper, developerUnlockEnabled, DEVELOPER_UNLOCK_KEY, DEVELOPER_UNLOCK_MIN_LENGTH, PER_USER,
+    MAX_LIMITS: DEVELOPER_LIMITS,
     SELECTED_MATCH_THRESHOLD, SELECTED_MIN_MATCHES };
 })();
