@@ -2142,11 +2142,16 @@ test('the developer passphrase on the dashboard raises a store install to 1000 a
   const passphrase = 'ダッシュボード用の長い合言葉 2026';
   const store = fixture();
   const disabled = await dashboard(store, { installType: 'normal' });
-  try { assert.equal(disabled.el('developerUnlock').disabled, true); } finally { disabled.close(); }
+  try {
+    assert.equal(disabled.el('developerUnlock').disabled, true);
+    // A build without a passphrase hash does not show the developer settings at all.
+    assert.equal(disabled.el('developerLimitSettings').hidden, true);
+  } finally { disabled.close(); }
   const page = await dashboard(store, { installType: 'normal', unlockHash: unlockHash(passphrase) });
   const until = async check => { for (let i = 0; i < 200 && !check(); i++) await new Promise(r => setTimeout(r, 20)); assert.ok(check()); };
   try {
     assert.equal(page.el('learningUserLimit').textContent, '200');
+    assert.equal(page.el('developerLimitSettings').hidden, false);
     assert.equal(page.el('developerUnlock').disabled, false);
     assert.equal(page.el('developerLock').disabled, true);
     page.el('developerPassphrase').value = 'ちがう長い合言葉 wrong wrong';
