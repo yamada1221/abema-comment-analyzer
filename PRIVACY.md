@@ -14,7 +14,7 @@ ABEMAコメント分析（非公式）（以下「本拡張機能」）は、ABE
 ## 2. 取り扱う情報
 
 1. 利用者がコメント記録をONにした場合：視聴ページで表示・受信したコメントの本文、投稿者ID、コメントID、投稿・取得日時、ページのURLとタイトル。
-2. 利用者が入力・設定した情報：投稿者タグ、ミュート対象、NGワード、除外ユーザー、学習用に指定したコメント、分析期間、指定番組の自動記録の設定（番組名・URL・曜日・時刻）。
+2. 利用者が入力・設定した情報：投稿者タグ、ミュート対象、NGワード、除外ユーザー、学習用に指定したコメント、分析期間、指定番組の自動記録の設定（番組名・URL・曜日・時刻）、開発者の動作確認用に学習型ミュートの上限を上げる設定。
 3. 動作のための情報：記録の状態、学習型ミュートの学習データ、自動ミュートの判定履歴、通信経由のコメント取得の診断情報（通信先のホスト名、経路の種類、件数、時刻）。診断情報には、コメント本文、認証情報、URLのクエリ文字列は含めません。
 
 コメント本文や投稿者IDには、個人に関する情報が含まれる場合があります。
@@ -85,7 +85,7 @@ ABEMA Comment Analyzer (Unofficial) (“the extension”) records comments recei
 ## 2. Information handled
 
 1. When the user turns recording on: comment text, poster ID, comment ID, post and capture times, and the page URL and title of comments shown or received on the viewing page.
-2. Information the user enters: poster tags, mute list, NG words, excluded users, comments picked for learning, analysis period, and scheduled-recording settings (program name, URL, days, times).
+2. Information the user enters: poster tags, mute list, NG words, excluded users, comments picked for learning, analysis period, scheduled-recording settings (program name, URL, days, times), and a setting for the developer’s own testing that raises the learning-mute limit.
 3. Information needed to operate: recording state, learning-mute data, the auto-mute log, and diagnostics for network-based comment capture (host name, route type, counts, times). Diagnostics never include comment text, authentication data or URL query strings.
 
 Comment text and poster IDs may contain information about individuals.
