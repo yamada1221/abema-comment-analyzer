@@ -26,7 +26,7 @@
       root.ABEMACommentStore.getRecent(),
       root.ABEMALearningMemoryStore.withLock(async store => ({
         ...await chrome.storage.local.get(['mutedUsers', 'learningAutoMutedUsers', 'learningSelectedSamples']),
-        developer: await root.ABEMACommentLearning.isDeveloperInstall(),
+        developer: await root.ABEMACommentLearning.isDeveloper(),
         learningMemory: await store.read()
       }))
     ]);

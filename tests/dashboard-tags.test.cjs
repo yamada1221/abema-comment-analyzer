@@ -66,7 +66,13 @@ async function dashboard(store, options = {}) {
   if (options.boundsRefreshMs) w.ABEMA_STORE_BOUNDS_REFRESH_MS = options.boundsRefreshMs;
   if (options.historyPageSize) w.ABEMA_ALL_HISTORY_PAGE_SIZE = options.historyPageSize;
   store.env.install(w);
-  for (const file of ['user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'comment-tools.js', 'auto-user-tags.js', 'tag-merge.js', 'learning-preview.js', 'dashboard-explorer.js', 'csv-export.js', 'dashboard.js']) w.eval(fs.readFileSync(path.join(root, file), 'utf8'));
+  if (!w.crypto?.subtle) Object.defineProperty(w, 'crypto', { value: require('node:crypto').webcrypto });
+  const sourceOf = file => {
+    const text = fs.readFileSync(path.join(root, file), 'utf8');
+    return file === 'learning-model.js' && options.unlockHash ? text.replace("const DEVELOPER_UNLOCK_SHA256 = '';",
+      `const DEVELOPER_UNLOCK_SHA256 = '${options.unlockHash}';`) : text;
+  };
+  for (const file of ['user-tags.js', 'learning-model.js', 'moderation-store.js', 'auto-program-schedules.js', 'comment-tools.js', 'auto-user-tags.js', 'tag-merge.js', 'learning-preview.js', 'dashboard-explorer.js', 'csv-export.js', 'dashboard.js']) w.eval(sourceOf(file));
   await w.ABEMADashboardReady;
   await settle();
   assert.equal(w.document.getElementById('versionInfo').textContent, 'v0.11.0 / 保存形式 7');
@@ -2128,5 +2134,35 @@ test('with the whole history on screen, new comments update the counts, users an
     await w.toggleMute('user-old'); await settle();
     el('hideMutedComments').checked = true; el('hideMutedComments').onchange();
     assert.match(el('commentStatus').textContent, /0件一致 \/ 分析範囲内 4件/);
+  } finally { page.close(); }
+});
+
+test('the developer passphrase on the dashboard raises a store install to 1000 and can be undone', async () => {
+  const { unlockHash } = require('../scripts/developer_unlock_hash.cjs');
+  const passphrase = 'ダッシュボード用の長い合言葉 2026';
+  const store = fixture();
+  const disabled = await dashboard(store, { installType: 'normal' });
+  try { assert.equal(disabled.el('developerUnlock').disabled, true); } finally { disabled.close(); }
+  const page = await dashboard(store, { installType: 'normal', unlockHash: unlockHash(passphrase) });
+  const until = async check => { for (let i = 0; i < 200 && !check(); i++) await new Promise(r => setTimeout(r, 20)); assert.ok(check()); };
+  try {
+    assert.equal(page.el('learningUserLimit').textContent, '200');
+    assert.equal(page.el('developerUnlock').disabled, false);
+    assert.equal(page.el('developerLock').disabled, true);
+    page.el('developerPassphrase').value = 'ちがう長い合言葉 wrong wrong';
+    await page.el('developerUnlock').onclick();
+    assert.equal(page.el('developerLimitMessage').textContent, '合言葉が違います。');
+    assert.equal(page.el('developerPassphrase').value, '');
+    page.el('developerPassphrase').value = passphrase;
+    await page.el('developerUnlock').onclick(); await settle();
+    assert.equal(page.el('developerLimitMessage').textContent, '上限を1000にしました。');
+    assert.equal(page.el('developerPassphrase').value, '');
+    assert.equal(JSON.stringify(store.state).includes(passphrase), false);
+    await until(() => page.el('learningUserLimit').textContent === '1000');
+    assert.equal(page.el('developerLimitState').textContent, '合言葉で上限を1000にしています。');
+    assert.equal(page.el('developerLock').disabled, false);
+    await page.el('developerLock').onclick(); await settle();
+    await until(() => page.el('learningUserLimit').textContent === '200');
+    assert.equal(Object.hasOwn(store.state, 'developerUnlock'), false);
   } finally { page.close(); }
 });

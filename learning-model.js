@@ -34,14 +34,59 @@
     return set;
   }
 
-  // Everyone gets the standard limits. Only the developer's unpacked build
-  // ("Load unpacked", installType "development") gets the larger ones. Store installs
-  // report "normal", and no stored setting can change this (no flag, no secret).
+  // Everyone gets the standard limits. The developer gets the larger ones on an unpacked
+  // build ("Load unpacked", installType "development") or after the passphrase below.
   const STANDARD_LIMITS = Object.freeze({ selectedSamples: 200, trainingUsers: 200 });
   const DEVELOPER_LIMITS = Object.freeze({ selectedSamples: 1000, trainingUsers: 1000 });
   const PER_USER = 40;
   function limits(developer) {
     return developer === true ? DEVELOPER_LIMITS : STANDARD_LIMITS;
+  }
+  // Store installs can also reach the developer limits with a passphrase entered on the
+  // dashboard. The passphrase is never stored or sent: PBKDF2 turns it into a token, the
+  // token is kept in chrome.storage.local, and only SHA-256(token) is written here. A
+  // stored token cannot be forged from this value, so a guessed storage flag no longer
+  // works. Empty means the passphrase is disabled. Make the value with
+  // `node scripts/developer_unlock_hash.cjs` and paste the 64 hex digits below.
+  const DEVELOPER_UNLOCK_SHA256 = '';
+  const DEVELOPER_UNLOCK_SALT = 'abema-comment-analyzer/developer-limit/v1';
+  const DEVELOPER_UNLOCK_ITERATIONS = 600000;
+  const DEVELOPER_UNLOCK_MIN_LENGTH = 16;
+  const DEVELOPER_UNLOCK_KEY = 'developerUnlock';
+  const HEX_256 = /^[0-9a-f]{64}$/;
+  const toHex = buffer => [...new Uint8Array(buffer)].map(b => b.toString(16).padStart(2, '0')).join('');
+  const fromHex = hex => new Uint8Array(hex.match(/../g).map(h => parseInt(h, 16)));
+  function developerUnlockEnabled() { return HEX_256.test(DEVELOPER_UNLOCK_SHA256); }
+  async function developerUnlockTokenValid(token) {
+    if (!developerUnlockEnabled() || typeof token !== 'string' || !HEX_256.test(token)) return false;
+    try {
+      return toHex(await globalThis.crypto.subtle.digest('SHA-256', fromHex(token))) === DEVELOPER_UNLOCK_SHA256;
+    } catch (_) { return false; }
+  }
+  async function deriveDeveloperUnlockToken(passphrase) {
+    const subtle = globalThis.crypto.subtle, encode = text => new TextEncoder().encode(text);
+    const key = await subtle.importKey('raw', encode(passphrase), 'PBKDF2', false, ['deriveBits']);
+    return toHex(await subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: encode(DEVELOPER_UNLOCK_SALT),
+      iterations: DEVELOPER_UNLOCK_ITERATIONS }, key, 256));
+  }
+  async function unlockDeveloper(passphrase) {
+    if (!developerUnlockEnabled()) return { ok: false, reason: 'disabled' };
+    if (typeof passphrase !== 'string' || [...passphrase].length < DEVELOPER_UNLOCK_MIN_LENGTH) return { ok: false, reason: 'short' };
+    const token = await deriveDeveloperUnlockToken(passphrase);
+    if (!await developerUnlockTokenValid(token)) return { ok: false, reason: 'mismatch' };
+    await globalThis.chrome.storage.local.set({ [DEVELOPER_UNLOCK_KEY]: token });
+    return { ok: true };
+  }
+  async function lockDeveloper() { await globalThis.chrome.storage.local.remove(DEVELOPER_UNLOCK_KEY); }
+  async function isDeveloperUnlocked() {
+    try {
+      const stored = await globalThis.chrome?.storage?.local?.get?.(DEVELOPER_UNLOCK_KEY);
+      return await developerUnlockTokenValid(stored?.[DEVELOPER_UNLOCK_KEY]);
+    } catch (_) { return false; }
+  }
+  // True for the developer's unpacked build, or after the developer passphrase.
+  async function isDeveloper() {
+    return await isDeveloperInstall() || await isDeveloperUnlocked();
   }
   let developerInstallCheck = null;
   function isDeveloperInstall() {
@@ -403,7 +448,8 @@
   }
 
   globalThis.ABEMACommentLearning = { analyze, normalizeMessage, updateMemory,
-    selectedCommentKey, normalizeSelectedSamples, activeSelectedSamples, addSelectedSample, limits, isDeveloperInstall, PER_USER,
+    selectedCommentKey, normalizeSelectedSamples, activeSelectedSamples, addSelectedSample, limits, isDeveloperInstall, isDeveloperUnlocked, isDeveloper,
+    unlockDeveloper, lockDeveloper, developerUnlockEnabled, DEVELOPER_UNLOCK_KEY, DEVELOPER_UNLOCK_MIN_LENGTH, PER_USER,
     MAX_LIMITS: DEVELOPER_LIMITS,
     SELECTED_MATCH_THRESHOLD, SELECTED_MIN_MATCHES };
 })();

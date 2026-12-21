@@ -4,7 +4,7 @@
     return ABEMALearningMemoryStore.withLock(async store => {
       const selectedOperation = command.type === 'SELECT_LEARNING_COMMENT' || command.type === 'REMOVE_LEARNING_COMMENT';
       const d = await chrome.storage.local.get(keys);
-      const developer = await ABEMACommentLearning.isDeveloperInstall();
+      const developer = await ABEMACommentLearning.isDeveloper();
       if (selectedOperation) {
         const previous = ABEMACommentLearning.normalizeSelectedSamples(d.learningSelectedSamples);
         let next;

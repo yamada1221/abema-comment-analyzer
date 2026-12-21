@@ -91,6 +91,29 @@ $('selectMuteLog').onclick=()=>{visibleMuteLog().filter(x=>!x.revokedAt).forEach
 $('revokeSelectedMutes').onclick=()=>revokeAutoMutes([...selectedMuteUsers]);
 
 function setTransferStatus(message,isError=false){const el=$('transferStatus');el.textContent=message;el.style.color=isError?'#f99':'#aaa';}
+async function renderDeveloperLimit() {
+  const install = await ABEMACommentLearning.isDeveloperInstall();
+  const unlocked = !install && await ABEMACommentLearning.isDeveloperUnlocked();
+  $('developerLimitState').textContent = install ? '未パッケージで読み込んでいるため、上限は1000です。' :
+    unlocked ? '合言葉で上限を1000にしています。' : '';
+  $('developerLock').disabled = !unlocked;
+  $('developerUnlock').disabled = install || unlocked || !ABEMACommentLearning.developerUnlockEnabled();
+}
+$('developerUnlock').onclick = async () => {
+  const input = $('developerPassphrase'), passphrase = input.value;
+  input.value = '';
+  $('developerLimitMessage').textContent = '確認しています…';
+  try {
+    const result = await ABEMACommentLearning.unlockDeveloper(passphrase);
+    $('developerLimitMessage').textContent = result.ok ? '上限を1000にしました。' :
+      result.reason === 'short' ? `合言葉は${ABEMACommentLearning.DEVELOPER_UNLOCK_MIN_LENGTH}文字以上です。` :
+      result.reason === 'disabled' ? 'この版では合言葉を使えません。' : '合言葉が違います。';
+  } catch (error) { $('developerLimitMessage').textContent = `確認できませんでした: ${error.message || error}`; }
+};
+$('developerLock').onclick = async () => {
+  await ABEMACommentLearning.lockDeveloper();
+  $('developerLimitMessage').textContent = '上限を200に戻しました。';
+};
 function renderSelectedLearningSamples() {
   const samples = learningSelectedSamples.samples;
   const {selectedSamples, trainingUsers} = ABEMACommentLearning.limits(developer);
@@ -605,7 +628,7 @@ async function reloadCommentRange(){commentsResetVersion++;try{await refreshStor
 let lastStoredWindowMinutes=null;
 // Settings of the last full load, and whether the candidate box waits for a selection to end.
 let lastLearningSettings,learningDrawHeld=false;
-async function load(renderForms=true){const previewVersion=learningInputVersion;const d=await chrome.storage.local.get(['mutedUsers','learningAutoMutedUsers','analysisWindowMinutes','historyLoadProgress','commentPanelOpenStatus','moderationSettings','autoMuteLog','autoProgramSettings','autoProgramStatus','userTags','learningSelectedSamples','autoTagSettings','backgroundCaptureStatus']);autoTagSettings=d.autoTagSettings;renderBackgroundCapture(d.backgroundCaptureStatus);developer=await ABEMACommentLearning.isDeveloperInstall();learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(d.learningSelectedSamples);userTags=ABEMAUserTags.normalizeMap(d.userTags);mutedUsers=(d.mutedUsers||[]).map(String);learningAutoMutedUsers=(d.learningAutoMutedUsers||[]).map(String);const storedWindow=Math.min(MAX_WINDOW_MINUTES,Math.max(1,Number(d.analysisWindowMinutes)||60));if(storedWindow!==lastStoredWindowMinutes){lastStoredWindowMinutes=storedWindow;windowMinutes=storedWindow;syncControlsFromMinutes(windowMinutes);if(allHistoryMode){setAllHistoryMode(false);$('historyRangeStatus').textContent='';}}await refreshStoredComments();renderHistoryStatus(d.historyLoadProgress);renderCommentPanelOpenStatus(d.commentPanelOpenStatus);if(renderForms){renderModerationSettings(d.moderationSettings);renderAutoProgramSettings(d.autoProgramSettings);}renderAutoProgramStatus(d.autoProgramStatus);renderAutoMuteLog(d.autoMuteLog);renderSelectedLearningSamples();lastLearningSettings=d.moderationSettings;if(previewVersion===learningInputVersion)renderLearningCandidates(d.moderationSettings);
+async function load(renderForms=true){const previewVersion=learningInputVersion;const d=await chrome.storage.local.get(['mutedUsers','learningAutoMutedUsers','analysisWindowMinutes','historyLoadProgress','commentPanelOpenStatus','moderationSettings','autoMuteLog','autoProgramSettings','autoProgramStatus','userTags','learningSelectedSamples','autoTagSettings','backgroundCaptureStatus']);autoTagSettings=d.autoTagSettings;renderBackgroundCapture(d.backgroundCaptureStatus);developer=await ABEMACommentLearning.isDeveloper();await renderDeveloperLimit();learningSelectedSamples=ABEMACommentLearning.normalizeSelectedSamples(d.learningSelectedSamples);userTags=ABEMAUserTags.normalizeMap(d.userTags);mutedUsers=(d.mutedUsers||[]).map(String);learningAutoMutedUsers=(d.learningAutoMutedUsers||[]).map(String);const storedWindow=Math.min(MAX_WINDOW_MINUTES,Math.max(1,Number(d.analysisWindowMinutes)||60));if(storedWindow!==lastStoredWindowMinutes){lastStoredWindowMinutes=storedWindow;windowMinutes=storedWindow;syncControlsFromMinutes(windowMinutes);if(allHistoryMode){setAllHistoryMode(false);$('historyRangeStatus').textContent='';}}await refreshStoredComments();renderHistoryStatus(d.historyLoadProgress);renderCommentPanelOpenStatus(d.commentPanelOpenStatus);if(renderForms){renderModerationSettings(d.moderationSettings);renderAutoProgramSettings(d.autoProgramSettings);}renderAutoProgramStatus(d.autoProgramStatus);renderAutoMuteLog(d.autoMuteLog);renderSelectedLearningSamples();lastLearningSettings=d.moderationSettings;if(previewVersion===learningInputVersion)renderLearningCandidates(d.moderationSettings);
   // Settings saved in another page must not take away a selection here either (#41 review).
   redrawUnlessSelecting();}
 // With the whole history every held comment is shown, so the copy is used as is.
@@ -783,7 +806,7 @@ $('refresh').onclick=()=>{document.getSelection()?.removeAllRanges();load();};$(
     JSON.stringify(ABEMAUserTags.get(userTags,String(c.userId)))
   ]);
   download('abema-comments.csv',ABEMACsvExport.parts(values),'text/csv;charset=utf-8');
-};chrome.storage.onChanged.addListener((c,a)=>{if(a!=='local')return;if(c.learningMemoryRevision||c.learningSelectedSamples||c.mutedUsers||c.learningAutoMutedUsers||c.moderationSettings||c.lastTransferImportAt){learningInputVersion++;clearLearningPreview();}const revision=c[ABEMACommentStore.REVISION_KEY]?.newValue;if(revision){if(revision.kind==='reset'){commentsResetVersion++;load(false);}else scheduleCommentRefresh();}if(c.lastTransferImportAt||c.mutedUsers||c.learningAutoMutedUsers||c.autoMuteLog||c.userTags||c.learningMemoryRevision||c.learningSelectedSamples||c.autoTagSettings||c.analysisWindowMinutes)load(false);if(c.moderationSettings)load(true);if(c.backgroundCaptureStatus)renderBackgroundCapture(c.backgroundCaptureStatus.newValue);if(c.autoProgramSettings)renderAutoProgramSettings(c.autoProgramSettings.newValue);if(c.autoProgramStatus)renderAutoProgramStatus(c.autoProgramStatus.newValue);if(c.historyLoadProgress)renderHistoryStatus(c.historyLoadProgress.newValue);if(c.commentPanelOpenStatus)renderCommentPanelOpenStatus(c.commentPanelOpenStatus.newValue);});
+};chrome.storage.onChanged.addListener((c,a)=>{if(a!=='local')return;if(c.developerUnlock||c.learningMemoryRevision||c.learningSelectedSamples||c.mutedUsers||c.learningAutoMutedUsers||c.moderationSettings||c.lastTransferImportAt){learningInputVersion++;clearLearningPreview();}const revision=c[ABEMACommentStore.REVISION_KEY]?.newValue;if(revision){if(revision.kind==='reset'){commentsResetVersion++;load(false);}else scheduleCommentRefresh();}if(c.lastTransferImportAt||c.developerUnlock||c.mutedUsers||c.learningAutoMutedUsers||c.autoMuteLog||c.userTags||c.learningMemoryRevision||c.learningSelectedSamples||c.autoTagSettings||c.analysisWindowMinutes)load(false);if(c.moderationSettings)load(true);if(c.backgroundCaptureStatus)renderBackgroundCapture(c.backgroundCaptureStatus.newValue);if(c.autoProgramSettings)renderAutoProgramSettings(c.autoProgramSettings.newValue);if(c.autoProgramStatus)renderAutoProgramStatus(c.autoProgramStatus.newValue);if(c.historyLoadProgress)renderHistoryStatus(c.historyLoadProgress.newValue);if(c.commentPanelOpenStatus)renderCommentPanelOpenStatus(c.commentPanelOpenStatus.newValue);});
 
 let userTags = {};
 let tagEditorUser = null;

@@ -468,7 +468,7 @@
         lastNonEmojiAt.clear();
         scheduleLearningAnalysis(500);
       }
-      if (changes.learningMemoryRevision || changes.learningSelectedSamples) scheduleLearningAnalysis(500);
+      if (changes.learningMemoryRevision || changes.learningSelectedSamples || changes.developerUnlock) scheduleLearningAnalysis(500);
       if (changes.learningRebuildRequest) scheduleLearningAnalysis(0);
     });
   }
