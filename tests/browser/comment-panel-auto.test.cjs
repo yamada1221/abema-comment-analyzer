@@ -4,6 +4,7 @@ const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { chromium } = require('playwright');
 const { abemaFeedFixture } = require('./abema-feed-fixture.cjs');
+const { waitForStorage } = require('./helpers.cjs');
 
 const TARGET = 'https://abema.tv/now-on-air/abema-news';
 
@@ -18,7 +19,12 @@ async function extension(captureEnabled) {
   await context.setOffline(true);
   await context.route('https://abema.tv/**', route => route.fulfill({ contentType: 'text/html', body: abemaFeedFixture() }));
   const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker', { timeout: 15000 });
+  // A new install writes captureEnabled:false in onInstalled after reading the key.
+  // Setting the key before that finishes is overwritten, so wait for the install
+  // default first, then set the value and confirm that it stays.
+  await waitForStorage(worker, 'captureEnabled', s => typeof s.captureEnabled === 'boolean');
   await worker.evaluate(enabled => chrome.storage.local.set({ captureEnabled: enabled }), captureEnabled);
+  await waitForStorage(worker, 'captureEnabled', s => s.captureEnabled === captureEnabled);
   return { context, worker };
 }
 
