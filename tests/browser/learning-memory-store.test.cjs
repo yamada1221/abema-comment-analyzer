@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const { chromium } = require('playwright');
 
-test('a 1000-user learning model is migrated and its next worker update broadcasts only a revision', async () => {
+test('a 1000-user learning model (developer build) is migrated and its next worker update broadcasts only a revision', async () => {
   const root = path.resolve(process.env.ABEMA_PACKAGE_SMOKE_DIR || path.join(__dirname, '../..'));
   const context = await chromium.launchPersistentContext('', {
     channel:'chromium', headless:true, ignoreDefaultArgs:['--disable-extensions'],
@@ -13,7 +13,7 @@ test('a 1000-user learning model is migrated and its next worker update broadcas
     const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
     const migrated = await worker.evaluate(async () => {
       const now = Date.now(), users = Array.from({length:1000}, (_, i) => 'user' + i);
-      await chrome.storage.local.set({mutedUsers:users, entitlement:'paid'});
+      await chrome.storage.local.set({mutedUsers:users});
       await refreshLearningMemory();
       const samples = users.flatMap(userId => Array.from({length:40}, (_, i) =>
         ({userId, message:'検証用の学習サンプル', createdAtMs:now-i})));

@@ -39,19 +39,28 @@ test('global and per-user bounds hold even for imported archives', () => {
   assert.equal(new Set(m.samples.map(c=>c.userId)).size,200);
   assert.ok(m.samples.every(c=>c.message.length<=160));
 });
-test('a downgrade freezes surplus training users and restores their eligibility on upgrade', () => {
+test('a standard install freezes surplus training users kept by a developer build and keeps them', () => {
   const ids = Array.from({length:1002}, (_, i) => 'm' + i);
   const input = ids.flatMap((userId, i) => comments(userId, now - i*1000));
-  const paid = updateMemory(null, input, ids, [], now, {entitlement:'paid'});
-  assert.equal(paid.samples.length, 5000);
-  const inactive = paid.samples.filter(c => c.userId === 'm999');
-  const free = updateMemory(paid, [...comments('m999', now), ...comments('m1001', now)], ids, [], now);
-  assert.deepEqual(free.samples.filter(c => c.userId === 'm999'), inactive);
-  assert.equal(free.samples.length, paid.samples.length);
-  assert.equal(free.samples.some(c => c.userId === 'm1001'), false);
-  assert.equal(analyze([], ids, [], {learningMemory:free, now}).trainingUsers, 200);
-  assert.equal(analyze([], ids, [], {learningMemory:free, now, entitlement:'paid'}).trainingUsers, 1000);
-  assert.equal(updateMemory(free, [], ids, ['m999'], now).samples.some(c => c.userId === 'm999'), false);
+  const developer = updateMemory(null, input, ids, [], now, {developer:true});
+  assert.equal(developer.samples.length, 5000);
+  const inactive = developer.samples.filter(c => c.userId === 'm999');
+  const standard = updateMemory(developer, [...comments('m999', now), ...comments('m1001', now)], ids, [], now);
+  assert.deepEqual(standard.samples.filter(c => c.userId === 'm999'), inactive);
+  assert.equal(standard.samples.length, developer.samples.length);
+  assert.equal(standard.samples.some(c => c.userId === 'm1001'), false);
+  assert.equal(analyze([], ids, [], {learningMemory:standard, now}).trainingUsers, 200);
+  assert.equal(analyze([], ids, [], {learningMemory:standard, now, developer:true}).trainingUsers, 1000);
+  assert.equal(updateMemory(standard, [], ids, ['m999'], now).samples.some(c => c.userId === 'm999'), false);
+});
+test('the old paid setting and any other value keep training users at 200', () => {
+  const ids = Array.from({length:250}, (_, i) => 'u' + i);
+  const input = ids.flatMap((userId, i) => comments(userId, now - i*1000));
+  for (const developer of [undefined, false, 'paid', 'true', 1, {}]) {
+    assert.equal(new Set(updateMemory(null, input, ids, [], now, {developer}).samples.map(c => c.userId)).size, 200);
+    assert.equal(analyze([], ids, [], {learningMemory:updateMemory(null, input, ids, [], now, {developer:true}), now,
+      developer, entitlement:'paid'}).trainingUsers, 200);
+  }
 });
 test('background persists memory across history removal and prunes after unmute', async () => {
   const {commentStoreEnv}=require('./helpers/comment-store-env.cjs');
