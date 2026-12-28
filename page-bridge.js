@@ -20,6 +20,7 @@
   let autoOpenRoute = null;
   let routeWatch = null;
   const LIVE_ROUTE = /^\/now-on-air\/[^/]+/;
+  const COMMENT_ELEMENTS = 'li, [role="listitem"], [class*="comment" i]';
 
   const isComment = (value) => value && typeof value === 'object' &&
     typeof value.message === 'string' && value.message.length > 0 &&
@@ -81,6 +82,52 @@
     return (element.innerText || '').trim();
   }
 
+  // ABEMA renders each comment with its own component, and React keeps that one
+  // comment in the component's props. Reading it names the author of a row exactly.
+  // The search stops at the list, whose props hold every comment on screen.
+  function ownComment(element) {
+    for (const key of Object.getOwnPropertyNames(element)) {
+      if (!key.startsWith('__reactFiber$')) continue;
+      try {
+        let fiber = element[key];
+        for (let hop = 0; fiber && hop < 4; hop++, fiber = fiber.return) {
+          const props = fiber.memoizedProps;
+          if (!props || typeof props !== 'object') continue;
+          const values = Object.values(props);
+          if (values.some((value) => Array.isArray(value) && value.some(isComment))) return null;
+          const own = values.find(isComment);
+          if (own) return own;
+        }
+      } catch (_) {}
+    }
+    return null;
+  }
+
+  // Hides every row under root that a muted user wrote, including rows that were on
+  // screen before the mute and past comments loaded with the panel. Returns how many
+  // rows had a readable author.
+  function hideMutedRows(root) {
+    let rows = 0;
+    let row = null;
+    const elements = [...root.querySelectorAll(COMMENT_ELEMENTS)];
+    if (root instanceof Element && root.matches(COMMENT_ELEMENTS)) elements.unshift(root);
+    for (const element of elements) {
+      // Parents come first, so the first element with an author is the whole row.
+      if (row?.contains(element)) continue;
+      const comment = ownComment(element);
+      if (!comment) continue;
+      row = element;
+      rows++;
+      const userId = String(comment.userId);
+      if (!mutedUsers.has(userId)) continue;
+      elementUsers.set(row, userId);
+      applyMuteToElement(row);
+    }
+    return rows;
+  }
+
+  // Fallback for a page whose rows do not expose their author. Matching by text can
+  // hide someone else's post with the same words, so hideMutedRows() comes first.
   function bindVisibleElement(comment, root) {
     // No need to retain per-element user identity unless there is an active
     // mute list. Recording and muting can be enabled independently.
@@ -148,14 +195,14 @@
     return [];
   }
 
-  function inspect(root) {
+  function inspect(root, matchByText) {
     if ((!captureAllowed && !mutedUsers.size) || !(root instanceof Element)) return 0;
     const comments = commentsFromReactNode(root);
     if (!comments.length) return 0;
     let added = 0;
     for (const comment of comments) {
       if (captureAllowed && emitComment(comment)) added++;
-      if (mutedUsers.size) bindVisibleElement(comment, root.parentElement || root);
+      if (matchByText) bindVisibleElement(comment, root.parentElement || root);
     }
     return added;
   }
@@ -189,10 +236,13 @@
 
   function scanVisibleComments() {
     if (!captureAllowed && !mutedUsers.size) return 0;
-    const candidates = document.querySelectorAll('li, [role="listitem"], [class*="comment" i]');
+    applyMute(); // Also forgets hidden rows that have left the page.
+    const matchByText = mutedUsers.size > 0 && hideMutedRows(document) === 0;
+    if (!captureAllowed && !matchByText) return 0;
+    const candidates = document.querySelectorAll(COMMENT_ELEMENTS);
     const start = Math.max(0, candidates.length - 120);
     let added = 0;
-    for (let i = start; i < candidates.length; i++) added += inspect(candidates[i]);
+    for (let i = start; i < candidates.length; i++) added += inspect(candidates[i], matchByText);
     return added;
   }
 
@@ -205,7 +255,7 @@
   }
 
   function findCommentScrollContainer() {
-    const commentNodes = [...document.querySelectorAll('li, [role="listitem"], [class*="comment" i]')].slice(-120);
+    const commentNodes = [...document.querySelectorAll(COMMENT_ELEMENTS)].slice(-120);
     const scores = new Map();
     for (const node of commentNodes) {
       let parent = node.parentElement;
@@ -615,16 +665,13 @@
     observer = new MutationObserver((records) => {
       let relevant = false;
       for (const record of records) {
-        if (!record.addedNodes.length) continue;
         for (const node of record.addedNodes) {
           if (!(node instanceof Element)) continue;
-          if (node.matches?.('li, [role="listitem"], [class*="comment" i]') ||
-              node.querySelector?.('li, [role="listitem"], [class*="comment" i]')) {
-            relevant = true;
-            break;
-          }
+          if (!node.matches(COMMENT_ELEMENTS) && !node.querySelector(COMMENT_ELEMENTS)) continue;
+          relevant = true;
+          // This runs before the next paint, so a muted comment does not flash.
+          if (mutedUsers.size) hideMutedRows(node);
         }
-        if (relevant) break;
       }
       if (relevant) scheduleScan();
     });
@@ -663,7 +710,8 @@
     } else if (data.type === 'SET_MUTED_USERS') {
       mutedUsers = new Set((data.payload || []).map(String));
       applyMute();
-      if (!mutedUsers.size) elementUsers.clear();
+      if (mutedUsers.size) hideMutedRows(document);
+      else elementUsers.clear();
       updateObservation();
     } else if (data.type === 'RESCAN') {
       scanVisibleComments();
